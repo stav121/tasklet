@@ -91,6 +91,7 @@ let _task = TaskBuilder::new(chrono::Utc)
 |---|---|---|
 | `Ok(Success)` | `Succeeded` | The next step runs |
 | `Ok(HadErrors)` | `HadErrors` | The next step runs; the run's outcome is `HadErrors` and `on_success` fires |
+| `Ok(Skipped)` | `Skipped` | The step decided not to run, for example a [`step_if`](#conditional-and-optional-steps) condition that did not hold. The next step runs; the outcome is not affected |
 | `Err(Error(reason))` | `Failed` after the last attempt | Retried under the task's `RetryPolicy`. After the last attempt the remaining steps are `Skipped`, the run's outcome is `Failed`, `on_failure` fires and the task stays scheduled |
 | `Err(ErrorDelete(reason))` | `Failed` | No retries. The run's outcome is `ForceRemoved`, `on_failure` fires, then `on_finish` with `FinishReason::ForceRemoved`, and the task is removed |
 | The step panics | As for `Err(Error(..))` | The panic is caught and treated as a retryable failure with the reason `step panicked: <message>` |
@@ -117,6 +118,8 @@ Every step attempt receives a `TaskContext`:
 | `attempt()` | The attempt number, starting at 1 |
 | `blackboard()` | The task-level `Blackboard`, shared across runs |
 | `run_store()` | A `Blackboard` created fresh for each run |
+| `set_value(v)`, `value::<T>()`, `with_value(\|t: &T\| ..)` | Typed values of the run, one per type; see [Reusable steps](#reusable-steps-and-typed-values) |
+| `resource::<T>()` | A resource registered on the scheduler, as `Shared<T>` |
 | `is_cancelled()`, `cancelled()` | Whether the task is being stopped; see [Control and shutdown](control-and-shutdown.md#cooperative-cancellation) |
 
 The task-level blackboard keeps values across runs. Attach one with `.blackboard(...)`,
@@ -197,10 +200,64 @@ let _task = TaskBuilder::new(chrono::Utc)
 | `RetryPolicy::fixed(max_retries, delay)` | `delay` |
 | `RetryPolicy::exponential(max_retries, base, factor)` | `base * factor^n`, capped by `with_max_delay` if set |
 
+A step written as a [`Step`](#reusable-steps-and-typed-values) can carry its own timeout
+and retry policy (`StepConfig`, or the `timeout` and `retry` arguments of
+`#[tasklet::step]`). They replace the task's settings for that step only.
+
 `max_retries` counts attempts after the first one, so `fixed(2, ..)` makes at most three
 attempts. `with_jitter` spreads the delays: `Jitter::Full` picks a value between 0 and
 the computed delay, `Jitter::Equal` between half the delay and the delay, and
 `Jitter::None` (the default) uses the delay as computed.
+
+## Reusable steps and typed values
+
+A closure step belongs to the task it is written in. A `Step` is a value that any task
+can use: it has a name, an optional `StepConfig` with its own timeout and retry policy,
+and a `StepSignature` that declares the typed values it reads and writes and the
+resources it uses. `TaskBuilder::step` and `Pipeline::step` add one.
+
+The usual way to write a step is an `async fn` with `#[tasklet::step]` (feature
+`macros`), described in [Writing tasks with the attribute macros](macros.md). The trait
+can also be implemented by hand, as in the example there.
+
+Typed values are the run's second store, next to `run_store()`. A value is stored under
+its type with `ctx.set_value(v)`, or by returning it from a `#[tasklet::step]` function,
+and read back with `ctx.value::<T>()` (a clone) or `ctx.with_value(|t: &T| ..)`. The
+store is created fresh for each run.
+
+```rust
+use tasklet::task::TaskStepStatusOk::Success;
+use tasklet::TaskBuilder;
+
+struct Batch(Vec<u32>);
+
+let _task = TaskBuilder::new(chrono::Utc)
+    .every_minutes(1)
+    .add_step("load", |ctx| async move {
+        ctx.set_value(Batch(vec![1, 2, 3]));
+        Ok(Success)
+    })
+    .add_step("count", |ctx| async move {
+        let size = ctx.with_value(|b: &Batch| b.0.len()).unwrap_or(0);
+        println!("batch of {size}");
+        Ok(Success)
+    })
+    .build();
+```
+
+When a task is added, the scheduler checks that every value a `Step` reads is written by
+an earlier `Step` of the task, and rejects the task with `TaskError::MissingStepInput`
+otherwise. A closure step can write anything, so the check stops at the first closure
+step.
+
+## Conditional and optional steps
+
+`step_if(predicate, step)` runs a `Step` only when the predicate holds for the run's
+context; otherwise the step is recorded as `Skipped` and the run continues.
+`optional(step)` runs a `Step` whose final failure is recorded as `HadErrors` instead of
+failing the run; the run's outcome is then `HadErrors`. A fatal `ErrorDelete` from an
+optional step still removes the task. Both are on `TaskBuilder` and `Pipeline`; see
+[the macro guide](macros.md#conditional-and-optional-steps) for an example.
 
 ## Lifecycle callbacks
 

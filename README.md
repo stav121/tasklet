@@ -19,8 +19,11 @@ list of async steps; each task runs in its own Tokio task, so a slow task never 
 the others. Tasks can retry, time out, report what happened through callbacks and
 events, and be paused, triggered or removed while the scheduler runs.
 
-> **Upgrading from 0.5.x?** 0.6.0 has breaking changes. Follow the
-> [migration guide](docs/MIGRATION.md).
+With the `macros` feature, steps are plain `async fn`s that any task can reuse, pass
+typed values to each other and receive shared resources such as a connection pool.
+
+> **Upgrading from 0.6.x?** 0.7.0 adds API and has two small breaking changes to
+> exhaustive matches. Follow the [migration guide](docs/MIGRATION.md).
 
 ## Installation
 
@@ -28,7 +31,15 @@ In your `Cargo.toml` add:
 
 ```toml
 [dependencies]
-tasklet = "0.6.0"
+tasklet = "0.7.0"
+```
+
+To write steps and tasks with the attribute macros `#[tasklet::step]`,
+`#[tasklet::task]` and `#[tasklet::main]`, enable the `macros` feature:
+
+```toml
+[dependencies]
+tasklet = { version = "0.7.0", features = ["macros"] }
 ```
 
 To derive `serde` on the observable state types and events (`TaskState`, `RunRecord`,
@@ -37,11 +48,12 @@ To derive `serde` on the observable state types and events (`TaskState`, `RunRec
 
 ```toml
 [dependencies]
-tasklet = { version = "0.6.0", features = ["serde"] }
+tasklet = { version = "0.7.0", features = ["serde"] }
 ```
 
-`tasklet` needs a Tokio runtime but enables only the Tokio features it uses itself. The
-examples below also need Tokio's `macros` and `rt-multi-thread` features
+`tasklet` needs a Tokio runtime but enables only the Tokio features it uses itself. With
+the `macros` feature, `#[tasklet::main]` starts the runtime and no direct Tokio
+dependency is needed. The builder examples below also need Tokio's `macros` and `rt-multi-thread` features
 (`signal` for Ctrl-C handling), and `chrono` for the timezone:
 
 ```toml
@@ -63,11 +75,96 @@ The minimum supported Rust version is set by `rust-version` in `Cargo.toml`.
 | thiserror | 2.0.17   |
 | fastrand  | 2.3      |
 | serde     | 1.0 (optional, `serde` feature) |
+| tasklet-macros | 0.7.0 (optional, `macros` feature) |
+
+Features: `macros` (the attribute macros, a multi-thread Tokio runtime and Ctrl-C
+handling), `signal` (Ctrl-C handling only, for `Scheduler::run_until_ctrl_c`) and
+`serde`.
 
 ## Example
 
-A task with two steps that runs at second 1 of every minute. The second step fails on
-every other run. More programs are in the [examples](examples) folder.
+Steps are `async fn`s; their arguments come from earlier steps (by type) or from
+resources registered on the scheduler. A task lists its steps and carries its schedule.
+`run_until_ctrl_c` checks every task before starting: a step that needs a value no
+earlier step produces, or a resource nobody registered, is reported as an error before
+anything runs.
+
+```rust
+use tasklet::prelude::*;
+
+struct Database {
+    url: String,
+}
+
+struct Connection {
+    queries: u32,
+}
+
+#[derive(Clone)]
+struct NewOrders(Vec<u32>);
+
+#[tasklet::step(timeout = "5s")]
+async fn open_connection(db: Shared<Database>) -> StepResult<Connection> {
+    log::info!("connecting to {}", db.url);
+    Ok(Connection { queries: 0 })
+}
+
+#[tasklet::step(retry = RetryPolicy::fixed(3, Duration::from_secs(1)))]
+async fn fetch_new_orders(conn: &mut Connection) -> StepResult<NewOrders> {
+    conn.queries += 1;
+    Ok(NewOrders(vec![1, 2, 3]))
+}
+
+#[tasklet::step]
+async fn mark_exported(conn: &mut Connection, orders: &NewOrders) -> StepResult {
+    conn.queries += 1;
+    log::info!("exported {} orders", orders.0.len());
+    Ok(())
+}
+
+#[tasklet::step]
+async fn notify_team(orders: &NewOrders) -> StepResult {
+    log::info!("{} orders exported", orders.0.len());
+    Ok(())
+}
+
+/// Every minute, at second 0.
+#[tasklet::task("0 * * * * *")]
+fn export_orders() -> Pipeline {
+    Pipeline::new()
+        .step(open_connection)
+        .step(fetch_new_orders)
+        // Runs only when there is something to export.
+        .step_if(
+            |ctx| ctx.with_value(|o: &NewOrders| !o.0.is_empty()).unwrap_or(false),
+            mark_exported,
+        )
+        // A failed notification does not fail the run.
+        .optional(notify_team)
+        .overlap(OverlapPolicy::Skip)
+}
+
+#[tasklet::main]
+async fn main() -> std::io::Result<()> {
+    Scheduler::new()
+        .add(export_orders)
+        .resource(Database { url: "postgres://localhost/shop".into() })
+        .max_concurrent_runs(4)
+        .run_until_ctrl_c()
+        .await?;
+    Ok(())
+}
+```
+
+The [macro guide](docs/macros.md) explains every argument kind, the attributes, and the
+checks. [`examples/macros_app`](examples/macros_app) is the same idea split into
+`steps.rs`, `tasks.rs` and `main.rs`.
+
+### Without the macros
+
+The builder API underneath works without the `macros` feature. A task with two steps
+that runs at second 1 of every minute; the second step fails on every other run. More
+programs are in the [examples](examples) folder.
 
 ```rust
 use log::info;
@@ -116,6 +213,14 @@ async fn main() {
 ```
 
 ## Features
+
+### Reusable, typed steps
+
+A `Step` is a value any task can use: an `async fn` marked `#[tasklet::step]`, or a type
+implementing the trait. Steps pass typed values to each other (`&T`, `&mut T` or a
+clone), receive scheduler resources as `Shared<T>`, and can carry their own timeout and
+retry policy. `step_if` runs a step only when a condition holds, and `optional` keeps a
+failing step from failing the run. See the [macro guide](docs/macros.md).
 
 ### Async steps with context
 
@@ -283,12 +388,13 @@ its own schedule. See [Adding tasks](docs/scheduling.md#adding-tasks).
 
 ## Documentation
 
-- [Guides](docs/README.md): tasks and steps, scheduling and concurrency, control and
-  shutdown, observability.
-- [Migration guide](docs/MIGRATION.md): code changes for 0.5.x to 0.6.0 and earlier
+- [Guides](docs/README.md): the attribute macros, tasks and steps, scheduling and
+  concurrency, control and shutdown, observability.
+- [Migration guide](docs/MIGRATION.md): code changes for 0.6.x to 0.7.0 and earlier
   breaking releases.
 - [API reference](https://docs.rs/tasklet) on docs.rs.
-- [Examples](examples): runnable programs, started with `cargo run --example <name>`.
+- [Examples](examples): runnable programs, started with `cargo run --example <name>`
+  (add `--features macros` for the ones that use the macros).
 
 ## Author
 

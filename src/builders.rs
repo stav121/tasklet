@@ -1,6 +1,8 @@
 use crate::blackboard::Blackboard;
 use crate::errors::{TaskError, TaskResult};
+use crate::pipeline::Pipeline;
 use crate::retry::RetryPolicy;
+use crate::step::{Conditional, Step};
 use crate::task::{
     boxed_callback, CallbackFn, FinishReport, MissedRunPolicy, OverlapPolicy, RunReport, Task,
     TaskContext, TaskStep, TaskStepStatusErr, TaskStepStatusOk, DEFAULT_HISTORY_LIMIT,
@@ -8,6 +10,7 @@ use crate::task::{
 use chrono::TimeZone;
 use cron::Schedule;
 use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Task builder function.
@@ -574,6 +577,92 @@ where
             + 'static,
     {
         self.steps.push(TaskStep::default(function));
+        self
+    }
+
+    /// Append a [`Step`], usually a `#[tasklet::step]` function. Its name becomes the
+    /// step's description, and its own timeout and retry policy, if any, replace the
+    /// task's for this step.
+    pub fn step<S: Step>(mut self, step: S) -> TaskBuilder<T> {
+        self.steps.push(TaskStep::from_step(step));
+        self
+    }
+
+    /// Append a step that runs only when `predicate` holds; see [`Pipeline::step_if`].
+    pub fn step_if<S, P>(mut self, predicate: P, step: S) -> TaskBuilder<T>
+    where
+        S: Step,
+        P: Fn(&TaskContext) -> bool + Send + Sync + 'static,
+    {
+        self.steps.push(TaskStep::from_step(Conditional {
+            step,
+            predicate: Arc::new(predicate),
+        }));
+        self
+    }
+
+    /// Append a step whose failure does not fail the run; see [`Pipeline::optional`].
+    pub fn optional<S: Step>(mut self, step: S) -> TaskBuilder<T> {
+        let mut step = TaskStep::from_step(step);
+        step.optional = true;
+        self.steps.push(step);
+        self
+    }
+
+    /// Append a [`Pipeline`]'s steps and apply every setting the pipeline sets,
+    /// replacing the builder's value for that setting.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tasklet::task::TaskStepStatusOk::Success;
+    /// use tasklet::{Pipeline, TaskBuilder};
+    ///
+    /// let task = TaskBuilder::new(chrono::Utc)
+    ///     .every_minutes(10)
+    ///     .name("sync")
+    ///     .pipeline(Pipeline::new().add_step("sync", |_ctx| async { Ok(Success) }).repeat(3))
+    ///     .build();
+    /// assert!(task.is_ok());
+    /// ```
+    pub fn pipeline(mut self, pipeline: Pipeline) -> TaskBuilder<T> {
+        self.steps.extend(pipeline.steps);
+        if pipeline.description.is_some() {
+            self.description = pipeline.description;
+        }
+        if pipeline.repeats.is_some() {
+            self.repeats = pipeline.repeats;
+        }
+        if pipeline.timeout.is_some() {
+            self.timeout = pipeline.timeout;
+        }
+        if pipeline.retry.is_some() {
+            self.retry_policy = pipeline.retry;
+        }
+        if let Some(overlap) = pipeline.overlap {
+            self.overlap = overlap;
+        }
+        if let Some(missed_runs) = pipeline.missed_runs {
+            self.missed_runs = missed_runs;
+        }
+        if pipeline.pool.is_some() {
+            self.pool = pipeline.pool;
+        }
+        if let Some(limit) = pipeline.history_limit {
+            self.history_limit = limit;
+        }
+        if pipeline.blackboard.is_some() {
+            self.blackboard = pipeline.blackboard;
+        }
+        if pipeline.on_success.is_some() {
+            self.on_success = pipeline.on_success;
+        }
+        if pipeline.on_failure.is_some() {
+            self.on_failure = pipeline.on_failure;
+        }
+        if pipeline.on_finish.is_some() {
+            self.on_finish = pipeline.on_finish;
+        }
         self
     }
 

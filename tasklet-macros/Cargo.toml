@@ -1,0 +1,30 @@
+[package]
+name = "tasklet-macros"
+version = "0.7.0"
+authors = ["Stavros Grigoriou <unix121@protonmail.com>"]
+edition = "2021"
+rust-version = "1.90.0"
+license = "MIT"
+repository = "https://github.com/stav121/tasklet"
+readme = "README.md"
+description = "Attribute macros for the tasklet task scheduler. Use them through tasklet's `macros` feature."
+keywords = ["cron", "scheduling", "tasks", "tasklet", "macros"]
+# The compile-fail tests need `tasklet` as a path dev-dependency, which is not part of the
+# published package, so they cannot run from it. They stay in the repository and in CI.
+exclude = ["tests/"]
+
+[lib]
+proc-macro = true
+
+[dependencies]
+syn = { version = "2.0", features = ["full"] }
+quote = "1.0"
+proc-macro2 = "1.0"
+# Validates cron expressions at compile time, with the same parser tasklet uses.
+cron = "0.15.0"
+
+[dev-dependencies]
+# A path-only dev-dependency on the parent crate (a cycle Cargo allows for
+# dev-dependencies); it is removed from the published manifest.
+tasklet = { path = "..", features = ["macros"] }
+trybuild = "1.0"

@@ -1,0 +1,5 @@
+error: a task function takes no arguments; steps receive their inputs instead
+ --> tests/ui/task_with_arguments.rs:2:8
+  |
+2 | fn job(limit: u32) -> tasklet::Pipeline {
+  |        ^^^^^

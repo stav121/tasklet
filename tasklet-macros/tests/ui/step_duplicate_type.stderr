@@ -1,0 +1,5 @@
+error: a step can take each value type once; it would otherwise borrow the same value twice
+ --> tests/ui/step_duplicate_type.rs:4:29
+  |
+4 | async fn twice(a: &Conn, b: &mut Conn) {}
+  |                             ^

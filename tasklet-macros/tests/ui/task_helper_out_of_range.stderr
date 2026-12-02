@@ -1,0 +1,17 @@
+error: `every_seconds` must be between 1 and 59
+ --> tests/ui/task_helper_out_of_range.rs:1:33
+  |
+1 | #[tasklet::task(every_seconds = 90)]
+  |                                 ^^
+
+error: `every_hours` must be between 1 and 23
+ --> tests/ui/task_helper_out_of_range.rs:6:31
+  |
+6 | #[tasklet::task(every_hours = 0)]
+  |                               ^
+
+error: `hourly_at` must be between 0 and 59
+  --> tests/ui/task_helper_out_of_range.rs:11:29
+   |
+11 | #[tasklet::task(hourly_at = 75)]
+   |                             ^^

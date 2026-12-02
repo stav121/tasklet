@@ -1,0 +1,13 @@
+error: invalid cron expression: 0 61 * * * *
+         ^
+       Minutes must be less than 59. ('61' specified.)
+ --> tests/ui/task_invalid_cron.rs:1:17
+  |
+1 | #[tasklet::task("0 61 * * * *")]
+  |                 ^^^^^^^^^^^^^^
+
+error: expected a cron expression with 6 or 7 fields (sec min hour day month weekday [year]), found 5
+ --> tests/ui/task_invalid_cron.rs:6:17
+  |
+6 | #[tasklet::task("* * * * *")]
+  |                 ^^^^^^^^^^^

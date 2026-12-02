@@ -1,0 +1,5 @@
+error: a step must return a named type (later steps look its output up by type), for example `StepResult<Rows>`
+ --> tests/ui/step_impl_trait_return.rs:2:22
+  |
+2 | async fn opaque() -> impl std::fmt::Debug {
+  |                      ^^^^

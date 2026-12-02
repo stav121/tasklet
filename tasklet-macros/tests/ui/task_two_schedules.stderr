@@ -1,0 +1,5 @@
+error: a task takes exactly one schedule
+ --> tests/ui/task_two_schedules.rs:1:32
+  |
+1 | #[tasklet::task("0 * * * * *", every_minutes = 5)]
+  |                                ^^^^^^^^^^^^^

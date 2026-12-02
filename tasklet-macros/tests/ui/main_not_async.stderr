@@ -1,0 +1,5 @@
+error: `#[tasklet::main]` goes on an `async fn`
+ --> tests/ui/main_not_async.rs:2:1
+  |
+2 | fn main() {}
+  | ^^

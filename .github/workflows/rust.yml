@@ -25,13 +25,17 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        # `-p tasklet`: with `--workspace`, the macro crate's dev-dependency would turn on
+        # tasklet's `macros` feature, and this run would no longer be feature-free.
+        run: cargo clippy -p tasklet --all-targets -- -D warnings
 
       - name: Clippy (all features)
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
       - name: Build
-        run: cargo build --verbose --all-targets
+        run: |
+          cargo build --verbose -p tasklet --all-targets
+          cargo build --verbose --workspace --all-targets --all-features
 
       - name: Run tests
         run: cargo test --verbose
@@ -41,6 +45,15 @@ jobs:
 
       - name: Run tests (serde feature)
         run: cargo test --features serde --verbose
+
+      # Every feature, plus the macro crate's compile-fail tests.
+      - name: Run tests (all features, workspace)
+        run: cargo test --workspace --all-features --verbose
+
+      - name: Docs
+        run: cargo doc --workspace --all-features --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
 
   test:
     name: Coverage
@@ -62,7 +75,7 @@ jobs:
 
       - name: Generate code coverage
         run: |
-          cargo tarpaulin --verbose --all-features --workspace --timeout 120 --run-types Tests --run-types Doctests --out Xml
+          cargo tarpaulin --verbose --all-features --workspace --exclude tasklet-macros --timeout 120 --run-types Tests --run-types Doctests --out Xml
 
       - name: Coverage upload
         uses: codecov/codecov-action@v4

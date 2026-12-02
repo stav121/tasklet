@@ -1,0 +1,5 @@
+error: unknown unit; use ms, s, m or h, for example "30s"
+ --> tests/ui/step_bad_duration.rs:1:27
+  |
+1 | #[tasklet::step(timeout = "5 parsecs")]
+  |                           ^^^^^^^^^^^

@@ -1,0 +1,5 @@
+error: a step cannot be generic
+ --> tests/ui/step_generic.rs:2:17
+  |
+2 | async fn generic<T>(value: &T) {}
+  |                 ^

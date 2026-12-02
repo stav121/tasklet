@@ -1,0 +1,5 @@
+error: `Self` has no meaning in a free function; a step cannot use it
+ --> tests/ui/step_uses_self.rs:3:8
+  |
+3 |     Ok(Self::default_value())
+  |        ^^^^

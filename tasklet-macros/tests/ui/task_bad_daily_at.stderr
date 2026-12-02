@@ -1,0 +1,5 @@
+error: expected a time of day as "HH:MM", for example "02:30"
+ --> tests/ui/task_bad_daily_at.rs:1:28
+  |
+1 | #[tasklet::task(daily_at = "25:00")]
+  |                            ^^^^^^^

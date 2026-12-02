@@ -7,6 +7,7 @@ use crate::errors::{TaskError, TaskResult};
 use crate::events::{SchedulerEvent, EVENT_CAPACITY};
 use crate::limits::Limiter;
 use crate::retry::RetryPolicy;
+use crate::step::{Resources, RunValues, Shared, Step, StepConfig, StepSignature};
 use crate::{step_log, task_log};
 use chrono::TimeZone;
 use chrono::{DateTime, Utc};
@@ -38,6 +39,10 @@ pub enum TaskStepStatusOk {
     Success,
     /// The step execution had errors but can continue the execution.
     HadErrors,
+    /// The step decided not to run, for example because the condition of a
+    /// [`step_if`](crate::TaskBuilder::step_if) step did not hold. Recorded as
+    /// [`StepStatus::Skipped`]; the run continues with the next step.
+    Skipped,
 }
 
 /// Possible error status values for a step's execution.
@@ -156,6 +161,8 @@ pub struct TaskContext {
     attempt: u32,
     blackboard: Blackboard,
     run_store: Blackboard,
+    values: RunValues,
+    resources: Resources,
     cancel: CancelToken,
 }
 
@@ -198,6 +205,63 @@ impl TaskContext {
     /// steps within a single run.
     pub fn run_store(&self) -> &Blackboard {
         &self.run_store
+    }
+
+    /// Store a typed value for the later steps of this run, replacing any earlier value
+    /// of the same type. This is the store `#[tasklet::step]` functions read their
+    /// arguments from and write their output to.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tasklet::task::TaskStepStatusOk::Success;
+    /// use tasklet::TaskBuilder;
+    ///
+    /// #[derive(Clone)]
+    /// struct Count(u32);
+    ///
+    /// let _task = TaskBuilder::new(chrono::Utc)
+    ///     .every_minutes(1)
+    ///     .add_step("count", |ctx| async move {
+    ///         ctx.set_value(Count(3));
+    ///         Ok(Success)
+    ///     })
+    ///     .add_step("read", |ctx| async move {
+    ///         assert_eq!(ctx.value::<Count>().map(|c| c.0), Some(3));
+    ///         Ok(Success)
+    ///     })
+    ///     .build();
+    /// ```
+    pub fn set_value<V: Send + 'static>(&self, value: V) {
+        self.values.insert(value);
+    }
+
+    /// A clone of the run's value of type `V`, if an earlier step stored one and no
+    /// step is borrowing it right now.
+    pub fn value<V: Clone + Send + 'static>(&self) -> Option<V> {
+        self.with_value(|value: &V| value.clone())
+    }
+
+    /// Call `f` with a reference to the run's value of type `V`, if an earlier step
+    /// stored one and no step is borrowing it right now. Useful in
+    /// [`step_if`](crate::TaskBuilder::step_if) conditions for values that are not
+    /// `Clone`.
+    pub fn with_value<V: Send + 'static, R>(&self, f: impl FnOnce(&V) -> R) -> Option<R> {
+        let slot = self.values.slot::<V>()?;
+        let guard = slot.try_lock().ok()?;
+        Some(f(&guard))
+    }
+
+    /// The scheduler resource of type `R`, if one was registered with
+    /// [`Scheduler::resource`](crate::Scheduler::resource) or
+    /// [`TaskScheduler::add_resource`](crate::TaskScheduler::add_resource).
+    pub fn resource<R: Send + Sync + 'static>(&self) -> Option<Shared<R>> {
+        self.resources.get::<R>()
+    }
+
+    /// The run's typed values.
+    pub(crate) fn values(&self) -> &RunValues {
+        &self.values
     }
 
     /// Whether the task is being stopped, because it was removed through
@@ -333,6 +397,13 @@ pub struct TaskStep {
     pub(crate) function: Box<ExecutableFn>,
     /// An (optional) short description.
     pub(crate) description: Option<String>,
+    /// The typed values the step reads and writes; `None` for plain closures.
+    pub(crate) signature: Option<StepSignature>,
+    /// Per-step timeout and retry overrides.
+    pub(crate) config: StepConfig,
+    /// Whether a failure of this step is recorded as `HadErrors` instead of failing
+    /// the run.
+    pub(crate) optional: bool,
 }
 
 impl fmt::Display for TaskStep {
@@ -366,6 +437,9 @@ impl TaskStep {
         Self {
             description: Some(description.to_string()),
             function: Box::new(move |ctx| Box::pin(function(ctx))),
+            signature: None,
+            config: StepConfig::default(),
+            optional: false,
         }
     }
 
@@ -390,7 +464,27 @@ impl TaskStep {
         Self {
             function: Box::new(move |ctx| Box::pin(function(ctx))),
             description: None,
+            signature: None,
+            config: StepConfig::default(),
+            optional: false,
         }
+    }
+
+    /// Wrap a [`Step`], keeping its name, signature and per-step configuration.
+    pub fn from_step<S: Step>(mut step: S) -> Self {
+        Self {
+            description: Some(step.name().into_owned()),
+            signature: step.signature(),
+            config: step.config(),
+            function: Box::new(move |ctx| step.call(ctx)),
+            optional: false,
+        }
+    }
+}
+
+impl<S: Step> From<S> for TaskStep {
+    fn from(step: S) -> Self {
+        TaskStep::from_step(step)
     }
 }
 
@@ -433,7 +527,9 @@ pub enum StepStatus {
     HadErrors,
     /// The step failed (after exhausting any retries) or timed out.
     Failed,
-    /// The step did not run because an earlier step failed.
+    /// The step did not run, because an earlier step failed or because the step
+    /// returned [`TaskStepStatusOk::Skipped`] (a [`step_if`](crate::TaskBuilder::step_if)
+    /// condition that did not hold).
     Skipped,
     /// The step did not run, or was not retried, because the task was being stopped.
     Cancelled,
@@ -638,6 +734,8 @@ pub(crate) struct SchedulerLinks {
     pub(crate) wake: Arc<Notify>,
     /// The scheduler's concurrency limits.
     pub(crate) limiter: Arc<Limiter>,
+    /// Resources registered on the scheduler, handed to steps by type.
+    pub(crate) resources: Resources,
 }
 
 impl Default for SchedulerLinks {
@@ -646,6 +744,7 @@ impl Default for SchedulerLinks {
             events: broadcast::channel(EVENT_CAPACITY).0,
             wake: Arc::new(Notify::new()),
             limiter: Arc::new(Limiter::default()),
+            resources: Resources::default(),
         }
     }
 }
@@ -975,6 +1074,13 @@ where
             cancel: CancelToken::new(),
             blackboard: Blackboard::new(),
         })
+    }
+
+    /// How the task is named in error messages: its name, else its description.
+    pub(crate) fn label(&self) -> String {
+        self.name
+            .clone()
+            .unwrap_or_else(|| self.description.clone())
     }
 
     /// Set the receiver for the task.
@@ -1361,9 +1467,8 @@ where
                 let started_at = Utc::now();
                 // Snapshot the timeout / retry configuration before borrowing
                 // `self.steps` mutably below.
-                let timeout = self.timeout;
-                let retry = self.retry_policy.clone();
-                let max_attempts = 1 + retry.as_ref().map(|r| r.max_retries).unwrap_or(0);
+                let task_timeout = self.timeout;
+                let task_retry = self.retry_policy.clone();
 
                 // Rebuild the per-step snapshot for this run.
                 self.reset_step_states();
@@ -1374,6 +1479,12 @@ where
                 // A fresh per-run store for step-to-step data flow, plus the task
                 // identity captured once so building each attempt's context is cheap.
                 let run_store = Blackboard::new();
+                let values = RunValues::default();
+                let resources = self
+                    .sink
+                    .as_ref()
+                    .map(|shared| shared.links.resources.clone())
+                    .unwrap_or_default();
                 let task_name: Option<Arc<str>> = self.name.as_deref().map(Arc::from);
                 let task_id = self.task_id;
                 let blackboard = self.blackboard.clone();
@@ -1391,6 +1502,15 @@ where
                     // The description is fixed per step; capture it for logging so we do
                     // not hold a borrow of `self.steps` across the awaited step future.
                     let step_desc = self.steps[index].to_string();
+                    // A step's own timeout and retry policy replace the task's.
+                    let optional = self.steps[index].optional;
+                    let timeout = self.steps[index].config.timeout_value().or(task_timeout);
+                    let retry = self.steps[index]
+                        .config
+                        .retry_value()
+                        .cloned()
+                        .or_else(|| task_retry.clone());
+                    let max_attempts = 1 + retry.as_ref().map(|r| r.max_retries).unwrap_or(0);
                     // Attempt the step, retrying `Error` failures and timeouts according
                     // to the retry policy. `ErrorDelete`, success and cancellation all end
                     // the attempt loop.
@@ -1438,6 +1558,8 @@ where
                             attempt,
                             blackboard: blackboard.clone(),
                             run_store: run_store.clone(),
+                            values: values.clone(),
+                            resources: resources.clone(),
                             cancel: cancel.clone(),
                         };
 
@@ -1496,6 +1618,16 @@ where
                                             step_desc
                                         );
                                         self.step_states[index].status = StepStatus::HadErrors;
+                                    }
+                                    TaskStepStatusOk::Skipped => {
+                                        step_log!(
+                                            self.task_id,
+                                            index,
+                                            log::Level::Debug,
+                                            "Skipped - {}",
+                                            step_desc
+                                        );
+                                        self.step_states[index].status = StepStatus::Skipped;
                                     }
                                 }
                                 self.status = Status::Executed;
@@ -1560,6 +1692,22 @@ where
                                         }
                                     }
                                     continue;
+                                } else if optional {
+                                    // An optional step's failure is recorded but does not
+                                    // end the run.
+                                    step_log!(
+                                        self.task_id,
+                                        index,
+                                        log::Level::Warn,
+                                        "Optional step failed, continuing: {} - {}",
+                                        err,
+                                        step_desc
+                                    );
+                                    self.step_states[index].status = StepStatus::HadErrors;
+                                    self.status = Status::Executed;
+                                    self.publish_steps();
+                                    self.emit_step_finished(run_id, index);
+                                    break;
                                 } else {
                                     step_log!(
                                         self.task_id,
