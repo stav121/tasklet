@@ -16,56 +16,58 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # Cheap gate: work out the crate version and whether it is already published.
+  # Cheap gate: work out each crate's version and whether it is already published.
   # Ordinary merges stop here without spinning up the full build.
   check:
-    name: Check version
+    name: Check versions
     runs-on: ubuntu-latest
     outputs:
-      should_publish: ${{ steps.check.outputs.should_publish }}
-      version: ${{ steps.meta.outputs.version }}
+      publish_macros: ${{ steps.check.outputs.publish_macros }}
+      publish_tasklet: ${{ steps.check.outputs.publish_tasklet }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Read crate name and version
-        id: meta
-        run: |
-          name=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].name')
-          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
-          echo "name=$name" >> "$GITHUB_OUTPUT"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "Crate: $name, version: $version"
-
-      - name: Check whether the version is already on crates.io
+      - name: Check whether each version is already on crates.io
         id: check
         run: |
-          name='${{ steps.meta.outputs.name }}'
-          version='${{ steps.meta.outputs.version }}'
-          # Build the crate's sparse-index path (same scheme crates.io uses).
-          lower=$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]')
-          len=${#lower}
-          if   [ "$len" -eq 1 ]; then path="1/$lower";
-          elif [ "$len" -eq 2 ]; then path="2/$lower";
-          elif [ "$len" -eq 3 ]; then path="3/${lower:0:1}/$lower";
-          else path="${lower:0:2}/${lower:2:2}/$lower"; fi
-          url="https://index.crates.io/$path"
-          echo "Index URL: $url"
-          # `|| true` so a 404 (crate/version not found) does not fail the step.
-          body=$(curl -sSL "$url" || true)
-          if printf '%s' "$body" | grep -qF "\"vers\":\"$version\""; then
-            echo "should_publish=false" >> "$GITHUB_OUTPUT"
-            echo "Version $version is already published, nothing to do."
-          else
-            echo "should_publish=true" >> "$GITHUB_OUTPUT"
-            echo "Version $version is new, it will be published."
-          fi
+          # Exit status 0 when version $2 of crate $1 is on crates.io. Uses the sparse
+          # index path scheme crates.io uses.
+          published() {
+            local lower path url body
+            lower=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
+            case ${#lower} in
+              1) path="1/$lower" ;;
+              2) path="2/$lower" ;;
+              3) path="3/${lower:0:1}/$lower" ;;
+              *) path="${lower:0:2}/${lower:2:2}/$lower" ;;
+            esac
+            url="https://index.crates.io/$path"
+            # `|| true` so a 404 (crate not published yet) does not fail the step.
+            body=$(curl -sSL "$url" || true)
+            printf '%s' "$body" | grep -qF "\"vers\":\"$2\""
+          }
+          version_of() {
+            cargo metadata --no-deps --format-version 1 \
+              | jq -r --arg name "$1" '.packages[] | select(.name == $name) | .version'
+          }
+          for crate in tasklet-macros tasklet; do
+            version=$(version_of "$crate")
+            key=$( [ "$crate" = tasklet ] && echo publish_tasklet || echo publish_macros )
+            if published "$crate" "$version"; then
+              echo "$key=false" >> "$GITHUB_OUTPUT"
+              echo "$crate $version is already published."
+            else
+              echo "$key=true" >> "$GITHUB_OUTPUT"
+              echo "$crate $version is new, it will be published."
+            fi
+          done
 
-  # Full gate + publish. Only runs when `check` decided the version is new.
+  # Full gate + publish. Runs when at least one crate has a new version.
   publish:
     name: Build and publish
     needs: check
-    if: needs.check.outputs.should_publish == 'true'
+    if: needs.check.outputs.publish_macros == 'true' || needs.check.outputs.publish_tasklet == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -79,13 +81,17 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        # `-p tasklet`: with `--workspace`, the macro crate's dev-dependency would turn on
+        # tasklet's `macros` feature, and this run would no longer be feature-free.
+        run: cargo clippy -p tasklet --all-targets -- -D warnings
 
       - name: Clippy (all features)
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
       - name: Build
-        run: cargo build --verbose --all-targets
+        run: |
+          cargo build --verbose -p tasklet --all-targets
+          cargo build --verbose --workspace --all-targets --all-features
 
       - name: Test
         run: cargo test --verbose
@@ -96,10 +102,23 @@ jobs:
       - name: Test (serde feature)
         run: cargo test --features serde --verbose
 
-      - name: Dry-run package
-        run: cargo publish --dry-run
+      - name: Test (all features, workspace)
+        run: cargo test --workspace --all-features --verbose
 
-      - name: Publish to crates.io
-        run: cargo publish
+      # tasklet depends on the exact tasklet-macros version, so the macros go first.
+      # `cargo publish -p tasklet` waits until the new tasklet-macros is in the index.
+      - name: Dry-run package (tasklet-macros)
+        if: needs.check.outputs.publish_macros == 'true'
+        run: cargo publish -p tasklet-macros --dry-run
+
+      - name: Publish tasklet-macros to crates.io
+        if: needs.check.outputs.publish_macros == 'true'
+        run: cargo publish -p tasklet-macros
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+
+      - name: Publish tasklet to crates.io
+        if: needs.check.outputs.publish_tasklet == 'true'
+        run: cargo publish -p tasklet
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}

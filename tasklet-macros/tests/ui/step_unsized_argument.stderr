@@ -1,0 +1,5 @@
+error: run values are stored by type and need a sized, owned type; use `String`, `Vec<T>` or a struct instead
+ --> tests/ui/step_unsized_argument.rs:2:23
+  |
+2 | async fn greet(name: &str) {}
+  |                       ^^^

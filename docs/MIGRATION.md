@@ -6,10 +6,81 @@ release, newest first. Releases that are not listed here (0.3.x to 0.4.x, 0.4.0 
 
 | Upgrade | Code changes needed | Section |
 |---|---|---|
+| 0.6.x to 0.7.0 | Exhaustive matches on `TaskStepStatusOk` and `TaskError` | [0.6.x to 0.7.0](#06x-to-070) |
 | 0.5.x to 0.6.0 | Step errors, callbacks, exhaustive matches, generator closures | [0.5.x to 0.6.0](#05x-to-060) |
 | 0.4.x to 0.5.0 | Step closures take a `TaskContext` | [0.4.x to 0.5.0](#04x-to-050) |
 | 0.3.x to 0.4.x | None | |
 | 0.2.x to 0.3.0 | Steps are async, `TaskGenerator::new` returns a `Result` | [0.2.x to 0.3.0](#02x-to-030) |
+
+## 0.6.x to 0.7.0
+
+0.7.0 adds reusable typed steps, conditional and optional steps, scheduler resources, the
+`Scheduler` front end and the attribute macros (feature `macros`); the
+[macro guide](macros.md) describes them. Code written for 0.6 keeps working unless it
+matches exhaustively on one of two enums.
+
+### Checklist
+
+1. Add an arm for `TaskStepStatusOk::Skipped` where you `match` on `TaskStepStatusOk`.
+2. Add a wildcard arm where you `match` exhaustively on `TaskError`. The enum is now
+   `#[non_exhaustive]` and has two new variants, `MissingStepInput` and
+   `MissingResource`.
+
+### `TaskStepStatusOk::Skipped`
+
+A step can now report that it did not run. The scheduler records it as
+`StepStatus::Skipped` and continues with the next step; the run's outcome is not
+affected. `step_if` uses it for a condition that does not hold.
+
+```rust
+use tasklet::task::TaskStepStatusOk;
+
+fn label(status: &TaskStepStatusOk) -> &'static str {
+    match status {
+        TaskStepStatusOk::Success => "ok",
+        TaskStepStatusOk::HadErrors => "ok with errors",
+        // New in 0.7.0.
+        TaskStepStatusOk::Skipped => "skipped",
+    }
+}
+# assert_eq!(label(&TaskStepStatusOk::Skipped), "skipped");
+```
+
+`StepStatus::Skipped` used to mean only "an earlier step failed". It now also covers a
+step that skipped itself, so code that reads `Skipped` as a sign of an earlier failure
+should check `RunRecord::failed_step` instead.
+
+### `TaskError` is `#[non_exhaustive]`
+
+```rust
+use tasklet::TaskError;
+
+fn describe(error: &TaskError) -> String {
+    match error {
+        TaskError::InvalidCronExpression(expression) => format!("bad schedule: {expression}"),
+        TaskError::DuplicateTaskName(name) => format!("name taken: {name}"),
+        // Required from 0.7.0 on; also covers MissingStepInput and MissingResource.
+        other => other.to_string(),
+    }
+}
+# assert!(describe(&TaskError::DuplicateTaskName("a".into())).contains("taken"));
+```
+
+### Behaviour changes that still compile
+
+- `TaskScheduler::add_task` now also rejects a task whose typed steps cannot be
+  satisfied (`TaskError::MissingStepInput`). Tasks built only from closures, as all 0.6
+  tasks are, are not affected.
+- `TaskError` converts into `std::io::Error` through `From`, so `?` works in a function
+  returning `std::io::Result`.
+
+### Adopting the new API
+
+Nothing forces a move to the macros. A good first step is to turn a step that several
+tasks repeat into a `#[tasklet::step]` function or a `Step` type and add it with
+`TaskBuilder::step`; closures and typed steps can be mixed in one task. Values a closure
+wrote to `run_store()` under a string key can move to typed values
+(`ctx.set_value(v)`, `ctx.value::<T>()`) one step at a time.
 
 ## 0.5.x to 0.6.0
 

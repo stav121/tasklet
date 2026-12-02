@@ -1,0 +1,5 @@
+error: a task function only describes the task and runs once at startup; make it a plain `fn` and put the async work in steps
+ --> tests/ui/task_async.rs:2:1
+  |
+2 | async fn job() -> tasklet::Pipeline {
+  | ^^^^^

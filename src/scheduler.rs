@@ -2,6 +2,7 @@ use crate::errors::{TaskError, TaskResult};
 use crate::events::{SchedulerEvent, EVENT_CAPACITY};
 use crate::generator::TaskGenerator;
 use crate::limits::Limiter;
+use crate::step::{check_steps, Resources};
 use crate::task::{
     run_task, FinishReason, RunKind, RunOutcome, RunRecord, SchedulerLinks, Status, StepState,
     Task, TaskCmd, TaskShared,
@@ -541,6 +542,9 @@ where
     links: SchedulerLinks,
     /// How long stopped tasks get to finish their current run before being aborted.
     grace: Duration,
+    /// Whether added tasks are also checked against the registered resources. Set by
+    /// [`Scheduler`](crate::Scheduler) once it starts.
+    strict_resources: bool,
 }
 
 /// `TaskScheduler` implementation.
@@ -579,8 +583,10 @@ where
                 events: broadcast::channel(EVENT_CAPACITY).0,
                 wake: Arc::new(Notify::new()),
                 limiter: Arc::new(Limiter::default()),
+                resources: Resources::default(),
             },
             grace: DEFAULT_GRACE_PERIOD,
+            strict_resources: false,
         }
     }
 
@@ -705,6 +711,48 @@ where
         self
     }
 
+    /// Register a resource that steps receive by type, as a [`Shared<R>`](crate::Shared)
+    /// argument of a `#[tasklet::step]` function or through
+    /// [`TaskContext::resource`](crate::TaskContext::resource). Registering a second
+    /// value of the same type replaces the first. Resources are shared by every task of
+    /// the scheduler, including tasks added earlier.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use tasklet::TaskScheduler;
+    /// struct Config {
+    ///     endpoint: String,
+    /// }
+    ///
+    /// let mut scheduler = TaskScheduler::default(chrono::Utc);
+    /// scheduler.add_resource(Config { endpoint: "https://example.com".into() });
+    /// ```
+    pub fn add_resource<R: Send + Sync + 'static>(&mut self, resource: R) -> &mut TaskScheduler<T> {
+        self.links.resources.insert(resource);
+        self
+    }
+
+    /// The registered resources.
+    pub(crate) fn resources(&self) -> &Resources {
+        &self.links.resources
+    }
+
+    /// Whether a pool with this name exists.
+    pub(crate) fn has_pool(&self, name: &str) -> bool {
+        self.links.limiter.has_pool(name)
+    }
+
+    /// Check the resources of every task added from now on, as well as its step chain.
+    pub(crate) fn check_resources(&mut self, enabled: bool) {
+        self.strict_resources = enabled;
+    }
+
+    /// The signal [`SchedulerHandle::shutdown`] notifies.
+    pub(crate) fn shutdown_signal(&self) -> Arc<Notify> {
+        self.shutdown.clone()
+    }
+
     /// Set a `TaskGenerator` instance for the TaskScheduler.
     ///
     /// # Arguments
@@ -788,6 +836,10 @@ where
                 return Err(TaskError::UnknownPool(pool.to_string()));
             }
         }
+        // Before `Scheduler` starts, resources may still be registered later, so only the
+        // step chain is checked; afterwards the resources are checked too.
+        let resources = self.strict_resources.then_some(&self.links.resources);
+        check_steps(&task.label(), &task.steps, resources)?;
 
         let id = self.next_id;
 

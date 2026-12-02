@@ -91,6 +91,7 @@
 //! }
 //! ```
 
+mod app;
 mod blackboard;
 mod builders;
 mod cancel;
@@ -98,17 +99,183 @@ pub mod errors;
 pub mod events;
 mod generator;
 mod limits;
+mod pipeline;
 pub mod retry;
 mod scheduler;
+pub mod step;
 pub mod task;
 
+#[cfg(test)]
+mod step_tests;
+
+pub use app::Scheduler;
 pub use blackboard::Blackboard;
 pub use builders::TaskBuilder;
 pub use errors::{TaskError, TaskResult};
 pub use events::SchedulerEvent;
 pub use generator::TaskGenerator;
+pub use pipeline::{IntoTask, Pipeline, TaskToken};
 pub use retry::{Backoff, Jitter, RetryPolicy};
 pub use scheduler::{SchedulerHandle, TaskScheduler, TaskSpawner, TaskState};
+pub use step::{Shared, Step, StepError, StepResult};
+
+#[doc(hidden)]
+pub use step::__private;
+
+/// Turn an `async fn` into a reusable [`Step`] (feature `macros`).
+///
+/// The attribute moves the function's body into a hidden type that implements [`Step`]
+/// and leaves a function of the same name in its place, so the name is passed to
+/// [`Pipeline::step`] or [`TaskBuilder::step`] like any value. That function only
+/// serves as a step (its argument, [`StepToken`](step::StepToken), cannot be built
+/// outside tasklet). To unit test a step's logic, put it in a plain function and call
+/// that from the step.
+///
+/// # Arguments of the function
+///
+/// | Argument | Supplied from |
+/// |---|---|
+/// | `&T` | the value of type `T` an earlier step of the run produced, borrowed |
+/// | `&mut T` | the same value, mutably borrowed; changes are seen by later steps |
+/// | `T` | a clone of that value (`T: Clone`) |
+/// | [`Shared<T>`] | the resource of type `T` registered on the scheduler |
+/// | `&TaskContext` or `TaskContext` (also spelled `Ctx`) | the step's [`TaskContext`] |
+///
+/// Borrowed values are handed back to the run when the step ends, also when it fails,
+/// times out or panics, so a retried step finds its inputs again. A step can take each
+/// value type once: the attribute rejects the same type written twice, and a step that
+/// still borrows one value twice (through a type alias, for example) fails with an
+/// error instead of waiting. Arguments must be sized, owned types (`String`, not
+/// `&str`), and the type names `Ctx` and `TaskContext` always mean the context.
+///
+/// # Return type
+///
+/// `()`, or `Result<T, E>` where `E` converts into
+/// [`TaskStepStatusErr`](task::TaskStepStatusErr) ([`StepError`] and `TaskStepStatusErr`
+/// do). The `Ok` value is stored under its type for later steps; `()` stores nothing.
+/// [`StepResult<T>`] is `Result<T, StepError>`, and any `std::error::Error` converts
+/// into [`StepError`] with `?`.
+///
+/// # Attribute arguments
+///
+/// * `name = "..."`: the step's name in logs, events and step states. Defaults to the
+///   function name.
+/// * `timeout = "5s"`: a per-attempt timeout for this step. A string with the unit `ms`,
+///   `s`, `m` or `h`, or any `Duration` expression.
+/// * `retry = <expr>`: a [`RetryPolicy`] for this step.
+///
+/// # Examples
+///
+/// ```
+/// use tasklet::prelude::*;
+///
+/// #[derive(Clone)]
+/// struct Orders(Vec<u32>);
+///
+/// #[tasklet::step(timeout = "5s")]
+/// async fn load() -> StepResult<Orders> {
+///     Ok(Orders(vec![3, 4]))
+/// }
+///
+/// #[tasklet::step(name = "sum orders", retry = RetryPolicy::fixed(2, Duration::from_millis(10)))]
+/// async fn total(orders: &Orders, ctx: &Ctx) -> StepResult<u32> {
+///     if ctx.is_cancelled() {
+///         return Err(StepError::msg("stopped"));
+///     }
+///     Ok(orders.0.iter().sum())
+/// }
+///
+/// let _pipeline = Pipeline::new().step(load).step(total);
+/// ```
+#[cfg(feature = "macros")]
+pub use tasklet_macros::step;
+
+/// Turn a function returning a [`Pipeline`] into a scheduled task (feature `macros`).
+///
+/// The function is a plain `fn` without arguments. It describes the task and runs once,
+/// when the task is added. As with steps, the attribute leaves a function of the same
+/// name that implements [`IntoTask`], which [`Scheduler::add`] takes.
+///
+/// # Attribute arguments
+///
+/// Exactly one schedule:
+///
+/// * a leading cron string, `#[task("0 */5 * * * *")]`, or `cron = "..."`. Six fields
+///   (with seconds) or seven (with year). Checked at compile time.
+/// * `every_seconds = N`, `every_minutes = N`, `every_hours = N`, `hourly_at = M`,
+///   `daily_at = "HH:MM"`: the [`TaskBuilder`] schedule helpers.
+///
+/// And optionally:
+///
+/// * `name = "..."`: the task's unique name. Defaults to the function name.
+/// * `description = "..."`: defaults to the name; [`Pipeline::description`] overrides it.
+///
+/// The timezone is the scheduler's (see [`Scheduler::with_timezone`]).
+///
+/// # Examples
+///
+/// ```
+/// use tasklet::prelude::*;
+///
+/// #[tasklet::step]
+/// async fn ping() {}
+///
+/// /// Pings every five minutes, skipping a slot if the previous ping still runs.
+/// #[tasklet::task("0 */5 * * * *")]
+/// fn heartbeat() -> Pipeline {
+///     Pipeline::new().step(ping).overlap(OverlapPolicy::Skip)
+/// }
+///
+/// #[tasklet::task(daily_at = "02:30", name = "nightly-ping")]
+/// fn nightly() -> Pipeline {
+///     Pipeline::new().step(ping)
+/// }
+///
+/// let _scheduler = Scheduler::new().add(heartbeat).add(nightly);
+/// ```
+#[cfg(feature = "macros")]
+pub use tasklet_macros::task;
+
+/// Run an `async fn main` on a multi-thread Tokio runtime (feature `macros`).
+///
+/// The same as `#[tokio::main]`, without a direct `tokio` dependency. The function may
+/// return any type `main` can return.
+///
+/// # Examples
+///
+/// ```no_run
+/// use tasklet::prelude::*;
+///
+/// #[tasklet::main]
+/// async fn main() -> std::io::Result<()> {
+///     Scheduler::new().run_until_ctrl_c().await?;
+///     Ok(())
+/// }
+/// ```
+#[cfg(feature = "macros")]
+pub use tasklet_macros::main;
+
+/// The items most programs need, for a single `use tasklet::prelude::*;`.
+///
+/// Also brings `std::time::Duration` into scope, since step and task settings take it.
+pub mod prelude {
+    pub use crate::step::Step;
+    pub use crate::task::{TaskStepStatusErr, TaskStepStatusOk};
+    pub use crate::{
+        Backoff, Blackboard, IntoTask, Jitter, MissedRunPolicy, OverlapPolicy, Pipeline,
+        RetryPolicy, Scheduler, SchedulerHandle, Shared, StepError, StepResult, TaskBuilder,
+        TaskContext, TaskError, TaskResult,
+    };
+    pub use std::time::Duration;
+
+    /// A shorter name for [`TaskContext`], for step arguments.
+    pub type Ctx = TaskContext;
+}
+
+// Lets the code the attribute macros generate, which names `::tasklet`, compile inside
+// this crate's own tests.
+extern crate self as tasklet;
+
 pub use task::{
     FinishReason, FinishReport, MissedRunPolicy, OverlapPolicy, RunOutcome, RunRecord, RunReport,
     Status, StepState, StepStatus, Task, TaskContext,
@@ -185,3 +352,23 @@ macro_rules! scheduler_log {
         }
     };
 }
+
+// The guides below are compiled as doctests so they cannot drift from the API. They are
+// left out of coverage runs (`cargo tarpaulin` sets `--cfg=tarpaulin`): tarpaulin skips a
+// `no_run` block by finding `no_run` on the reported source line, and for an included
+// file that line is in this file, so it would run examples that never stop.
+
+/// Compiles the Rust blocks of the attribute macro guide as doctests.
+#[cfg(all(doctest, feature = "macros", not(tarpaulin)))]
+#[doc = include_str!("../docs/macros.md")]
+pub struct MacrosGuide;
+
+/// Compiles the Rust blocks of the tasks and steps guide as doctests.
+#[cfg(all(doctest, not(tarpaulin)))]
+#[doc = include_str!("../docs/tasks-and-steps.md")]
+pub struct TasksAndStepsGuide;
+
+/// Compiles the Rust blocks of the scheduling guide as doctests.
+#[cfg(all(doctest, not(tarpaulin)))]
+#[doc = include_str!("../docs/scheduling.md")]
+pub struct SchedulingGuide;

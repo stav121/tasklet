@@ -1,0 +1,5 @@
+error: a step must be an `async fn`
+ --> tests/ui/step_not_async.rs:2:1
+  |
+2 | fn not_async() -> tasklet::StepResult {
+  | ^^
