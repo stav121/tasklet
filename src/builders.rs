@@ -5,9 +5,9 @@ use crate::retry::RetryPolicy;
 use crate::step::{Conditional, Step};
 use crate::task::{
     boxed_callback, CallbackFn, FinishReport, MissedRunPolicy, OverlapPolicy, RunReport, Task,
-    TaskContext, TaskStep, TaskStepStatusErr, TaskStepStatusOk, DEFAULT_HISTORY_LIMIT,
+    TaskContext, TaskStep, TaskStepStatusErr, TaskStepStatusOk, Timing, DEFAULT_HISTORY_LIMIT,
 };
-use chrono::TimeZone;
+use chrono::{DateTime, TimeZone, Utc};
 use cron::Schedule;
 use std::future::Future;
 use std::sync::Arc;
@@ -28,11 +28,16 @@ where
     history_limit: usize,
     /// The provided `TaskStep` vector.
     steps: Vec<TaskStep>,
-    /// The provided `Schedule`, if not given,
-    /// it will be defaulted to once every hour.
+    /// The provided `Schedule`. Without one, the expression below is parsed at build
+    /// time; it defaults to every second.
     schedule: Option<Schedule>,
     /// The original expression string, for error reporting
     expression: String,
+    /// A one-shot timing set by [`once`](Self::once) or [`at`](Self::at); replaces the
+    /// cron schedule.
+    timing: Option<Timing>,
+    /// Whether independent steps run at the same time.
+    parallel: bool,
     /// Max number of repeats.
     repeats: Option<usize>,
     /// (Optional) per-step execution timeout.
@@ -81,6 +86,8 @@ where
             history_limit: DEFAULT_HISTORY_LIMIT,
             schedule: None,
             expression: "* * * * * * *".to_string(), // Default expression
+            timing: None,
+            parallel: false,
             repeats: None,
             timeout: None,
             retry_policy: None,
@@ -176,6 +183,7 @@ where
     /// let _task = TaskBuilder::new(chrono::Local).every("* * * * * * *").build().unwrap();
     /// ```
     pub fn every(mut self, expression: &str) -> TaskBuilder<T> {
+        self.timing = None;
         self.expression = expression.to_string();
         match expression.parse() {
             Ok(schedule) => {
@@ -269,6 +277,115 @@ where
     /// ```
     pub fn hourly_at(self, minute: u32) -> TaskBuilder<T> {
         self.every(&format!("0 {} * * * * *", minute))
+    }
+
+    /// Run the task once, as soon as the scheduler dispatches it, then remove it.
+    ///
+    /// Replaces any schedule set with [`every`](Self::every) or a helper, and implies
+    /// [`repeat(1)`](Self::repeat): the task leaves the scheduler after its run, whether
+    /// the run succeeded, failed or was cancelled. Useful for work that has to happen
+    /// once at startup, or for one-off jobs added at runtime through a
+    /// [`TaskSpawner`](crate::TaskSpawner).
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// # use tasklet::TaskBuilder;
+    /// # use tasklet::task::TaskStepStatusOk::Success;
+    /// let _task = TaskBuilder::new(chrono::Utc)
+    ///     .once()
+    ///     .name("warm-cache")
+    ///     .add_step("load", |_ctx| async { Ok(Success) })
+    ///     .build()
+    ///     .unwrap();
+    /// ```
+    pub fn once(mut self) -> TaskBuilder<T> {
+        self.timing = Some(Timing::Once);
+        self.schedule = None;
+        self.expression = "* * * * * * *".to_string();
+        self
+    }
+
+    /// Run the task once at `when`, then remove it.
+    ///
+    /// `when` may be in any timezone. A time in the past runs as soon as the scheduler
+    /// dispatches the task, subject to the task's [`MissedRunPolicy`]:
+    /// [`MissedRunPolicy::Skip`] drops it if it is later than the grace period, and the
+    /// task then leaves without running. Like [`once`](Self::once), this replaces any
+    /// cron schedule and implies [`repeat(1)`](Self::repeat).
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// # use tasklet::TaskBuilder;
+    /// # use tasklet::task::TaskStepStatusOk::Success;
+    /// let in_ten_minutes = chrono::Utc::now() + chrono::Duration::minutes(10);
+    /// let _task = TaskBuilder::new(chrono::Local)
+    ///     .at(in_ten_minutes)
+    ///     .add_step("send reminder", |_ctx| async { Ok(Success) })
+    ///     .build()
+    ///     .unwrap();
+    /// ```
+    pub fn at<Tz: TimeZone>(mut self, when: DateTime<Tz>) -> TaskBuilder<T> {
+        self.timing = Some(Timing::At(when.with_timezone(&Utc)));
+        self.schedule = None;
+        self.expression = "* * * * * * *".to_string();
+        self
+    }
+
+    /// Run steps as soon as the steps they depend on have finished, instead of one after
+    /// the other.
+    ///
+    /// Dependencies come from the steps' [`StepSignature`](crate::step::StepSignature)s,
+    /// which `#[tasklet::step]` generates from the argument and return types. A step
+    /// waits for every earlier step that uses a value of the same type when either of
+    /// them writes the value or takes it as `&mut`; steps that only read a value run at
+    /// the same time. A step without a signature (a closure added with
+    /// [`add_step`](Self::add_step), or a [`Step`] that does not declare one) waits for
+    /// every earlier step, and every later step waits for it.
+    ///
+    /// When a step fails, no further step starts; steps already running finish, and the
+    /// run fails with the first failure. Without this setting steps run in the order
+    /// they were added.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use tasklet::step::{Step, StepSignature};
+    /// use tasklet::task::{StepFuture, TaskContext, TaskStepStatusOk::Success};
+    /// use std::borrow::Cow;
+    ///
+    /// struct Rows(Vec<u32>);
+    ///
+    /// /// A step that reads `Rows` and writes nothing.
+    /// struct Report(&'static str);
+    ///
+    /// impl Step for Report {
+    ///     fn name(&self) -> Cow<'static, str> { self.0.into() }
+    ///     fn signature(&self) -> Option<StepSignature> {
+    ///         Some(StepSignature::new().reads::<Rows>())
+    ///     }
+    ///     fn call(&mut self, _ctx: TaskContext) -> StepFuture {
+    ///         Box::pin(async { Ok(Success) })
+    ///     }
+    /// }
+    ///
+    /// // "sum" and "count" both only read `Rows`, so they run at the same time.
+    /// let _task = tasklet::TaskBuilder::new(chrono::Utc)
+    ///     .every_minutes(5)
+    ///     .parallel()
+    ///     .add_step("load", |ctx| async move {
+    ///         ctx.set_value(Rows(vec![1, 2, 3]));
+    ///         Ok(Success)
+    ///     })
+    ///     .step(Report("sum"))
+    ///     .step(Report("count"))
+    ///     .build()
+    ///     .unwrap();
+    /// ```
+    pub fn parallel(mut self) -> TaskBuilder<T> {
+        self.parallel = true;
+        self
     }
 
     /// Set the max repeats for the generated `Task`.
@@ -594,10 +711,12 @@ where
         S: Step,
         P: Fn(&TaskContext) -> bool + Send + Sync + 'static,
     {
-        self.steps.push(TaskStep::from_step(Conditional {
+        let mut conditional = TaskStep::from_step(Conditional {
             step,
             predicate: Arc::new(predicate),
-        }));
+        });
+        conditional.conditional = true;
+        self.steps.push(conditional);
         self
     }
 
@@ -627,6 +746,9 @@ where
     /// ```
     pub fn pipeline(mut self, pipeline: Pipeline) -> TaskBuilder<T> {
         self.steps.extend(pipeline.steps);
+        if pipeline.parallel {
+            self.parallel = true;
+        }
         if pipeline.description.is_some() {
             self.description = pipeline.description;
         }
@@ -697,8 +819,17 @@ where
             self.timezone,
         )?;
 
-        // Set the validated schedule
+        // Set the validated schedule, or the one-shot timing that replaces it.
         task.set_schedule(schedule);
+        let repeats = match self.timing {
+            Some(timing) => {
+                task.set_timing(timing);
+                Some(1)
+            }
+            None => self.repeats,
+        };
+        task.repeats = repeats;
+        task.set_parallel(self.parallel);
 
         // Set the steps
         task.set_steps(self.steps);

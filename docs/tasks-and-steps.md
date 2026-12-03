@@ -93,14 +93,16 @@ let _task = TaskBuilder::new(chrono::Utc)
 | `Ok(HadErrors)` | `HadErrors` | The next step runs; the run's outcome is `HadErrors` and `on_success` fires |
 | `Ok(Skipped)` | `Skipped` | The step decided not to run, for example a [`step_if`](#conditional-and-optional-steps) condition that did not hold. The next step runs; the outcome is not affected |
 | `Err(Error(reason))` | `Failed` after the last attempt | Retried under the task's `RetryPolicy`. After the last attempt the remaining steps are `Skipped`, the run's outcome is `Failed`, `on_failure` fires and the task stays scheduled |
+| `Err(Permanent(reason))` | `Failed` | No retries: retrying cannot fix the cause, for example bad input or a missing value. Otherwise as for `Error`: the run fails and the task stays scheduled |
 | `Err(ErrorDelete(reason))` | `Failed` | No retries. The run's outcome is `ForceRemoved`, `on_failure` fires, then `on_finish` with `FinishReason::ForceRemoved`, and the task is removed |
 | The step panics | As for `Err(Error(..))` | The panic is caught and treated as a retryable failure with the reason `step panicked: <message>` |
 
-Build errors with `TaskStepStatusErr::error(reason)` and
-`TaskStepStatusErr::error_delete(reason)`. The reason is stored in the step's
+Build errors with `TaskStepStatusErr::error(reason)`, `TaskStepStatusErr::permanent(reason)`
+and `TaskStepStatusErr::error_delete(reason)`. The reason is stored in the step's
 `StepState::error` and in `RunRecord::error`, next to `RunRecord::failed_step`.
-`err.reason()` returns it, `err.is_fatal()` is true for `ErrorDelete`, and `Display`
-prints the reason.
+`err.reason()` returns it, `err.is_fatal()` is true for `ErrorDelete`,
+`err.is_retryable()` is true only for `Error`, and `Display` prints the reason.
+`TaskStepStatusErr` is `#[non_exhaustive]`, so a `match` on it needs a wildcard arm.
 
 When the task is being removed or the scheduler is shutting down, different rules apply;
 see [Control and shutdown](control-and-shutdown.md#cooperative-cancellation).
@@ -223,7 +225,8 @@ can also be implemented by hand, as in the example there.
 Typed values are the run's second store, next to `run_store()`. A value is stored under
 its type with `ctx.set_value(v)`, or by returning it from a `#[tasklet::step]` function,
 and read back with `ctx.value::<T>()` (a clone) or `ctx.with_value(|t: &T| ..)`. The
-store is created fresh for each run.
+store is created fresh for each run. Values must be `Send + Sync + 'static`, because
+steps of a [parallel](#parallel-steps) task can read the same value at the same time.
 
 ```rust
 use tasklet::task::TaskStepStatusOk::Success;
@@ -250,6 +253,35 @@ an earlier `Step` of the task, and rejects the task with `TaskError::MissingStep
 otherwise. A closure step can write anything, so the check stops at the first closure
 step.
 
+Code that moves values between tasks without knowing their types, such as an
+orchestrator passing one task's outputs to the next, uses the type-erased form:
+`ctx.erased_value(&TypeRef::of::<T>())` returns a `RunValue` and
+`ctx.set_erased_value(value)` stores one. A `RunValue` shares the value; moving it into
+another run does not copy it.
+
+```rust
+use tasklet::step::{RunValue, TypeRef};
+use tasklet::task::TaskStepStatusOk::Success;
+use tasklet::TaskBuilder;
+
+struct Batch(Vec<u32>);
+
+let _task = TaskBuilder::new(chrono::Utc)
+    .every_minutes(1)
+    .add_step("receive", |ctx| async move {
+        // A value handed over from elsewhere, for example another task's output.
+        let incoming = RunValue::new(Batch(vec![4, 5]));
+        assert_eq!(incoming.type_ref(), TypeRef::of::<Batch>());
+        ctx.set_erased_value(incoming);
+        Ok(Success)
+    })
+    .add_step("count", |ctx| async move {
+        assert_eq!(ctx.with_value(|b: &Batch| b.0.len()), Some(2));
+        Ok(Success)
+    })
+    .build();
+```
+
 ## Conditional and optional steps
 
 `step_if(predicate, step)` runs a `Step` only when the predicate holds for the run's
@@ -258,6 +290,80 @@ context; otherwise the step is recorded as `Skipped` and the run continues.
 failing the run; the run's outcome is then `HadErrors`. A fatal `ErrorDelete` from an
 optional step still removes the task. Both are on `TaskBuilder` and `Pipeline`; see
 [the macro guide](macros.md#conditional-and-optional-steps) for an example.
+
+A `step_if` condition is decided on the step's first attempt. If the step then fails
+and is retried, the condition is not checked again.
+
+## Parallel steps
+
+By default a task's steps run one after the other. `TaskBuilder::parallel()` (or
+`Pipeline::parallel()`, or `parallel` in `#[tasklet::task]`) starts each step as soon as
+the steps it depends on have finished. Dependencies come from the steps' signatures:
+
+| Earlier step | Later step | The later step waits? |
+|---|---|---|
+| Writes `T` | Reads, changes (`&mut`) or writes `T` | Yes |
+| Reads `T` | Changes or writes `T` | Yes |
+| Reads `T` | Reads `T` | No, both run at the same time |
+| Uses resource `R` | Uses resource `R` | No; a resource is shared by design |
+| Has no signature (a closure, or a `Step` returning `None`) | Any | Yes, and every later step waits for it |
+| Any | Has no signature | Yes |
+| Any | Added with `step_if` | Yes; its condition can read any value. Later steps depend on it through its signature |
+
+Order in the task still matters: a step only ever waits for steps added before it. The
+`#[tasklet::step]` attribute writes the signature from the argument and return types; a
+hand-written `Step` declares it with `StepSignature::reads`, `modifies`, `writes` and
+`uses`.
+
+```rust
+use std::borrow::Cow;
+use std::time::Duration;
+use tasklet::step::{Step, StepSignature};
+use tasklet::task::{StepFuture, TaskContext, TaskStepStatusOk::Success};
+use tasklet::TaskBuilder;
+
+struct Orders(Vec<u32>);
+
+/// Reads `Orders` and takes a while; two of these run at the same time.
+struct Report(&'static str);
+
+impl Step for Report {
+    fn name(&self) -> Cow<'static, str> {
+        self.0.into()
+    }
+
+    fn signature(&self) -> Option<StepSignature> {
+        Some(StepSignature::new().reads::<Orders>())
+    }
+
+    fn call(&mut self, ctx: TaskContext) -> StepFuture {
+        Box::pin(async move {
+            let count = ctx.with_value(|o: &Orders| o.0.len()).unwrap_or(0);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            println!("{count} orders");
+            Ok(Success)
+        })
+    }
+}
+
+let _task = TaskBuilder::new(chrono::Utc)
+    .every_minutes(5)
+    .parallel()
+    .add_step("load", |ctx| async move {
+        ctx.set_value(Orders(vec![1, 2, 3]));
+        Ok(Success)
+    })
+    .step(Report("daily totals"))
+    .step(Report("per customer"))
+    .build();
+```
+
+In this task "load" is a closure, so both reports wait for it; they then run together.
+
+When a step fails in a parallel task, no further step starts. Steps already running
+finish, the steps never started are `Skipped`, and the run fails with the first failure.
+Each step keeps its own timeout and retry policy. Steps of one run share its
+cancellation: cancelling the run stops all of them.
 
 ## Lifecycle callbacks
 

@@ -3,7 +3,7 @@ members = ["tasklet-macros"]
 
 [package]
 name = "tasklet"
-version = "0.7.0"
+version = "0.8.0"
 authors = ["Stavros Grigoriou <unix121@protonmail.com>"]
 edition = "2021"
 rust-version = "1.90.0"
@@ -30,10 +30,14 @@ thiserror = "2.0.17"
 # Small, dependency-free PRNG used only for retry backoff jitter.
 fastrand = "2.3"
 # Optional: the `#[tasklet::step]`, `#[tasklet::task]` and `#[tasklet::main]` attributes.
-tasklet-macros = { version = "=0.7.0", path = "tasklet-macros", optional = true }
+tasklet-macros = { version = "=0.8.0", path = "tasklet-macros", optional = true }
 # Optional: enables `Serialize`/`Deserialize` on the observable state types
 # (`TaskState`, `Status`, `StepState`, `RunRecord`, ...) behind the `serde` feature.
 serde = { version = "1.0", features = ["derive"], optional = true }
+# Optional: `tasklet.run` and `tasklet.step` spans behind the `tracing` feature.
+tracing = { version = "0.1.40", optional = true }
+# Optional: run and step counters and histograms behind the `metrics` feature.
+metrics = { version = "0.24", optional = true }
 
 [features]
 default = []
@@ -45,6 +49,10 @@ serde = ["dep:serde", "chrono/serde"]
 macros = ["dep:tasklet-macros", "tokio/rt-multi-thread", "signal"]
 # `Scheduler::run_until_ctrl_c`: graceful shutdown on Ctrl-C.
 signal = ["tokio/signal"]
+# A `tasklet.run` span per run and a `tasklet.step` span per step attempt.
+tracing = ["dep:tracing"]
+# Run and step counts and durations through the `metrics` facade.
+metrics = ["dep:metrics"]
 
 [dev-dependencies]
 simple_logger = "5.1.0"
@@ -54,6 +62,8 @@ serde_json = "1.0"
 # Examples and tests need the macros and a multi-thread runtime on top of the
 # library's minimal feature set.
 tokio = { version = "1.48.0", features = ["rt-multi-thread", "macros"] }
+# Used only by the `telemetry` example to print the spans.
+tracing-subscriber = { version = "0.3.18", default-features = false, features = ["fmt", "ansi"] }
 
 [lints.rust]
 # `tarpaulin` is set by cargo-tarpaulin; see the guide doctests at the end of src/lib.rs.
@@ -70,3 +80,15 @@ required-features = ["macros"]
 [[example]]
 name = "conditional_and_optional_steps"
 required-features = ["macros"]
+
+[[example]]
+name = "parallel_steps"
+required-features = ["macros"]
+
+[[example]]
+name = "testing_steps"
+required-features = ["macros"]
+
+[[example]]
+name = "telemetry"
+required-features = ["tracing", "metrics"]

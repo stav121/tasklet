@@ -22,8 +22,9 @@ events, and be paused, triggered or removed while the scheduler runs.
 With the `macros` feature, steps are plain `async fn`s that any task can reuse, pass
 typed values to each other and receive shared resources such as a connection pool.
 
-> **Upgrading from 0.6.x?** 0.7.0 adds API and has two small breaking changes to
-> exhaustive matches. Follow the [migration guide](docs/MIGRATION.md).
+> **Upgrading from 0.7.x?** 0.8.0 adds parallel steps, one-shot tasks, cancelling a
+> single run, tracing and metrics, and a test harness. Run values must now be `Sync`, and
+> a few matches need a wildcard. Follow the [migration guide](docs/MIGRATION.md).
 
 ## Installation
 
@@ -31,7 +32,7 @@ In your `Cargo.toml` add:
 
 ```toml
 [dependencies]
-tasklet = "0.7.0"
+tasklet = "0.8.0"
 ```
 
 To write steps and tasks with the attribute macros `#[tasklet::step]`,
@@ -39,7 +40,7 @@ To write steps and tasks with the attribute macros `#[tasklet::step]`,
 
 ```toml
 [dependencies]
-tasklet = { version = "0.7.0", features = ["macros"] }
+tasklet = { version = "0.8.0", features = ["macros"] }
 ```
 
 To derive `serde` on the observable state types and events (`TaskState`, `RunRecord`,
@@ -48,7 +49,7 @@ To derive `serde` on the observable state types and events (`TaskState`, `RunRec
 
 ```toml
 [dependencies]
-tasklet = { version = "0.7.0", features = ["serde"] }
+tasklet = { version = "0.8.0", features = ["serde"] }
 ```
 
 `tasklet` needs a Tokio runtime but enables only the Tokio features it uses itself. With
@@ -75,11 +76,14 @@ The minimum supported Rust version is set by `rust-version` in `Cargo.toml`.
 | thiserror | 2.0.17   |
 | fastrand  | 2.3      |
 | serde     | 1.0 (optional, `serde` feature) |
-| tasklet-macros | 0.7.0 (optional, `macros` feature) |
+| tasklet-macros | 0.8.0 (optional, `macros` feature) |
+| tracing   | 0.1 (optional, `tracing` feature) |
+| metrics   | 0.24 (optional, `metrics` feature) |
 
 Features: `macros` (the attribute macros, a multi-thread Tokio runtime and Ctrl-C
-handling), `signal` (Ctrl-C handling only, for `Scheduler::run_until_ctrl_c`) and
-`serde`.
+handling), `signal` (Ctrl-C handling only, for `Scheduler::run_until_ctrl_c`), `serde`,
+`tracing` (a span per run and per step attempt) and `metrics` (run and step counters and
+histograms).
 
 ## Example
 
@@ -222,6 +226,41 @@ clone), receive scheduler resources as `Shared<T>`, and can carry their own time
 retry policy. `step_if` runs a step only when a condition holds, and `optional` keeps a
 failing step from failing the run. See the [macro guide](docs/macros.md).
 
+### Parallel steps
+
+Mark a task `parallel` and each step starts as soon as the steps it depends on have
+finished. Dependencies come from the step signatures: steps that only read a value run
+at the same time, and a step that writes or changes a value waits for the steps before
+it that use the value. See [Parallel steps](docs/tasks-and-steps.md#parallel-steps).
+
+```rust
+use tasklet::prelude::*;
+
+#[derive(Clone)]
+struct Orders(Vec<u32>);
+
+#[tasklet::step]
+async fn load() -> StepResult<Orders> {
+    Ok(Orders(vec![120, 80]))
+}
+
+#[tasklet::step]
+async fn revenue(orders: &Orders) -> StepResult<u32> {
+    Ok(orders.0.iter().sum())
+}
+
+#[tasklet::step]
+async fn count(orders: &Orders) -> StepResult<usize> {
+    Ok(orders.0.len())
+}
+
+// `revenue` and `count` run together once `load` has finished.
+#[tasklet::task(every_minutes = 15, parallel)]
+fn order_stats() -> Pipeline {
+    Pipeline::new().step(load).step(revenue).step(count)
+}
+```
+
 ### Async steps with context
 
 Every step is a closure that returns a future, so it can `.await` I/O and timers. It
@@ -249,7 +288,8 @@ let _task = TaskBuilder::new(chrono::Utc)
 
 ### Failures, retries, timeouts and callbacks
 
-A step fails with `TaskStepStatusErr::error(reason)` (retryable) or
+A step fails with `TaskStepStatusErr::error(reason)` (retryable),
+`TaskStepStatusErr::permanent(reason)` (not retried) or
 `TaskStepStatusErr::error_delete(reason)` (removes the task). Timeouts apply to each step
 attempt; a `RetryPolicy` retries failed attempts with fixed or exponential backoff and
 optional jitter. Callbacks receive a report of the run or of why the task left.
@@ -278,7 +318,8 @@ Use a cron expression with `every(..)`, or a helper: `every_seconds`, `every_min
 `every_hours`, `hourly_at` and `daily_at`. The scheduler sleeps until the next task is
 due, so runs start on their slot. `OverlapPolicy` decides what happens when a slot comes
 due while the previous run is still going, and `MissedRunPolicy` what happens to a run
-that starts late. Details: [Scheduling and concurrency](docs/scheduling.md).
+that starts late. `once()` runs a task one time as soon as possible and `at(time)` one
+time at a given moment. Details: [Scheduling and concurrency](docs/scheduling.md).
 
 ```rust
 use std::time::Duration;
@@ -316,8 +357,8 @@ scheduler
 
 ### Runtime control and graceful shutdown
 
-A `SchedulerHandle` pauses, resumes, triggers and removes tasks by id or name, and shuts
-the scheduler down. Removal and shutdown are cooperative: steps see the request through
+A `SchedulerHandle` pauses, resumes, triggers, cancels the current run of, and removes
+tasks by id or name, and shuts the scheduler down. Removal and shutdown are cooperative: steps see the request through
 `ctx.is_cancelled()` or `ctx.cancelled().await`, runs in progress get a grace period
 (5 seconds by default, set with `TaskScheduler::grace_period`) and are aborted after it.
 Details: [Control and shutdown](docs/control-and-shutdown.md).
@@ -380,6 +421,34 @@ tokio::spawn(async move {
 });
 ```
 
+With the `tracing` feature, every run and every step attempt gets a span, so a step's own
+logs and traces carry the task, run, step and attempt. With the `metrics` feature, run
+and step counts and durations are recorded through the `metrics` facade for any
+exporter, such as Prometheus. Each `StepState` and `RunRecord` also carries its start
+and end times.
+
+### Testing
+
+`tasklet::testing::TestRun` runs a step, a pipeline or a task once in a test, with the
+values and resources you give it, and returns each step's final state and the values the
+run produced. See [Testing](docs/testing.md).
+
+```rust
+use tasklet::prelude::*;
+use tasklet::testing::TestRun;
+
+#[tasklet::step]
+async fn double(input: &u32) -> StepResult<u64> {
+    Ok(u64::from(*input) * 2)
+}
+
+#[tokio::test]
+async fn doubles() {
+    let report = TestRun::new().value(21u32).run_step(double).await.unwrap();
+    assert_eq!(report.value::<u64>(), Some(42));
+}
+```
+
 ### Adding tasks at runtime
 
 `scheduler.spawner()` returns a cloneable, `Send` `TaskSpawner` that adds fully built
@@ -389,8 +458,8 @@ its own schedule. See [Adding tasks](docs/scheduling.md#adding-tasks).
 ## Documentation
 
 - [Guides](docs/README.md): the attribute macros, tasks and steps, scheduling and
-  concurrency, control and shutdown, observability.
-- [Migration guide](docs/MIGRATION.md): code changes for 0.6.x to 0.7.0 and earlier
+  concurrency, control and shutdown, observability, testing.
+- [Migration guide](docs/MIGRATION.md): code changes for 0.7.x to 0.8.0 and earlier
   breaking releases.
 - [API reference](https://docs.rs/tasklet) on docs.rs.
 - [Examples](examples): runnable programs, started with `cargo run --example <name>`

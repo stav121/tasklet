@@ -64,6 +64,7 @@ impl TypeRef {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StepSignature {
     inputs: Vec<TypeRef>,
+    modified: Vec<TypeRef>,
     resources: Vec<TypeRef>,
     output: Option<TypeRef>,
 }
@@ -77,6 +78,17 @@ impl StepSignature {
     /// The step reads a value of type `T` written by an earlier step.
     pub fn reads<T: 'static>(mut self) -> Self {
         self.inputs.push(TypeRef::of::<T>());
+        self
+    }
+
+    /// The step reads and changes a value of type `T` written by an earlier step (a
+    /// `&mut T` argument). Like [`reads`](Self::reads), the value must exist; in a
+    /// [parallel](crate::TaskBuilder::parallel) task the step also gets exclusive access
+    /// to it, so no other step using `T` runs at the same time.
+    pub fn modifies<T: 'static>(mut self) -> Self {
+        let ty = TypeRef::of::<T>();
+        self.inputs.push(ty);
+        self.modified.push(ty);
         self
     }
 
@@ -99,6 +111,11 @@ impl StepSignature {
         &self.inputs
     }
 
+    /// The values the step changes in place (a subset of [`inputs`](Self::inputs)).
+    pub fn modified(&self) -> &[TypeRef] {
+        &self.modified
+    }
+
     /// The resources the step uses.
     pub fn resources(&self) -> &[TypeRef] {
         &self.resources
@@ -107,6 +124,23 @@ impl StepSignature {
     /// The value the step writes, if any.
     pub fn output(&self) -> Option<TypeRef> {
         self.output
+    }
+
+    /// Whether this step has to wait for `earlier` in a parallel task: both use a value
+    /// of the same type and at least one of them writes or changes it. Two steps that
+    /// only read a value may run at the same time. Resources are not considered; a
+    /// [`Shared<T>`] is shared by design.
+    pub(crate) fn depends_on(&self, earlier: &StepSignature) -> bool {
+        let touches = |s: &StepSignature, ty: &TypeRef| {
+            s.inputs.contains(ty) || s.output.as_ref() == Some(ty)
+        };
+        let exclusive = |s: &StepSignature, ty: &TypeRef| {
+            s.modified.contains(ty) || s.output.as_ref() == Some(ty)
+        };
+        self.inputs
+            .iter()
+            .chain(self.output.iter())
+            .any(|ty| touches(earlier, ty) && (exclusive(self, ty) || exclusive(earlier, ty)))
     }
 }
 
@@ -269,7 +303,10 @@ where
     }
 
     fn call(&mut self, ctx: TaskContext) -> StepFuture {
-        if (self.predicate)(&ctx) {
+        // The condition is decided on the first attempt. A retry only happens after the
+        // step ran, so the condition held then; checking it again could turn a failed
+        // step into a skipped one.
+        if ctx.attempt() > 1 || (self.predicate)(&ctx) {
             self.step.call(ctx)
         } else {
             Box::pin(async { Ok(TaskStepStatusOk::Skipped) })
@@ -327,6 +364,15 @@ impl StepError {
         }
     }
 
+    /// A failure that retrying cannot fix, such as bad input or configuration: the step
+    /// fails at once without using its retries, and the task stays scheduled (see
+    /// [`TaskStepStatusErr::Permanent`]).
+    pub fn permanent(reason: impl Into<String>) -> Self {
+        StepError {
+            inner: TaskStepStatusErr::permanent(reason),
+        }
+    }
+
     /// The failure's reason.
     pub fn reason(&self) -> &str {
         self.inner.reason()
@@ -335,6 +381,11 @@ impl StepError {
     /// Whether the failure removes the task.
     pub fn is_fatal(&self) -> bool {
         self.inner.is_fatal()
+    }
+
+    /// Whether the step may be retried after this failure.
+    pub fn is_retryable(&self) -> bool {
+        self.inner.is_retryable()
     }
 }
 
@@ -372,7 +423,7 @@ pub type StepResult<T = ()> = Result<T, StepError>;
 /// `E: Into<TaskStepStatusErr>` (for example [`StepError`] or [`TaskStepStatusErr`]).
 pub trait StepOutput {
     /// The value stored for later steps.
-    type Value: Send + 'static;
+    type Value: Send + Sync + 'static;
 
     /// Split into the stored value or the step's failure.
     fn into_step_result(self) -> Result<Self::Value, TaskStepStatusErr>;
@@ -388,7 +439,7 @@ impl StepOutput for () {
 
 impl<T, E> StepOutput for Result<T, E>
 where
-    T: Send + 'static,
+    T: Send + Sync + 'static,
     E: Into<TaskStepStatusErr>,
 {
     type Value = T;
@@ -464,24 +515,96 @@ impl fmt::Debug for Resources {
     }
 }
 
-/// A slot holding one typed value of a run. A `tokio` mutex, so a step can hold the
-/// value across `.await` points and the value survives a step that is timed out or
-/// panics while borrowing it.
-pub(crate) type Slot<T> = Arc<tokio::sync::Mutex<T>>;
+/// A slot holding one typed value of a run. A `tokio` read-write lock, so a step can hold
+/// the value across `.await` points, steps of a parallel task can read it at the same
+/// time, and the value survives a step that is timed out or panics while borrowing it.
+pub(crate) type Slot<T> = Arc<tokio::sync::RwLock<T>>;
+
+/// A run value whose type is only known at run time, for code that moves values
+/// between steps or tasks without naming their types (an orchestrator passing one
+/// task's outputs to another task, for example).
+///
+/// Cloning is cheap and shares the value: a `RunValue` taken from one run with
+/// [`TaskContext::erased_value`] and put into another with
+/// [`TaskContext::set_erased_value`] is the same value in both, not a copy.
+///
+/// # Examples
+///
+/// ```
+/// use tasklet::step::{RunValue, TypeRef};
+///
+/// struct Rows(Vec<u32>);
+///
+/// let value = RunValue::new(Rows(vec![1, 2, 3]));
+/// assert_eq!(value.type_ref(), TypeRef::of::<Rows>());
+/// assert_eq!(value.with(|rows: &Rows| rows.0.len()), Some(3));
+/// assert_eq!(value.with(|text: &String| text.len()), None);
+/// ```
+#[derive(Clone)]
+pub struct RunValue {
+    ty: TypeRef,
+    slot: AnyArc,
+}
+
+impl RunValue {
+    /// Wrap a value.
+    pub fn new<T: Send + Sync + 'static>(value: T) -> Self {
+        let slot: Slot<T> = Arc::new(tokio::sync::RwLock::new(value));
+        RunValue {
+            ty: TypeRef::of::<T>(),
+            slot,
+        }
+    }
+
+    /// The type of the value.
+    pub fn type_ref(&self) -> TypeRef {
+        self.ty
+    }
+
+    /// Call `f` with the value if it is a `T` and no step is changing it right now.
+    pub fn with<T: Send + Sync + 'static, R>(&self, f: impl FnOnce(&T) -> R) -> Option<R> {
+        let slot = self
+            .slot
+            .clone()
+            .downcast::<tokio::sync::RwLock<T>>()
+            .ok()?;
+        let guard = slot.try_read().ok()?;
+        Some(f(&guard))
+    }
+}
+
+impl fmt::Debug for RunValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RunValue")
+            .field("type", &self.ty.name())
+            .finish_non_exhaustive()
+    }
+}
 
 /// The typed values of one run, keyed by type. Created fresh for every run.
 #[derive(Clone, Default)]
 pub(crate) struct RunValues(Arc<Mutex<HashMap<TypeId, AnyArc>>>);
 
 impl RunValues {
-    pub(crate) fn insert<T: Send + 'static>(&self, value: T) {
-        let slot: Slot<T> = Arc::new(tokio::sync::Mutex::new(value));
+    /// The value of the given type, type-erased.
+    pub(crate) fn get_erased(&self, ty: &TypeRef) -> Option<RunValue> {
+        let slot = self.0.lock().unwrap().get(&ty.id)?.clone();
+        Some(RunValue { ty: *ty, slot })
+    }
+
+    /// Store a type-erased value, replacing any value of the same type.
+    pub(crate) fn insert_erased(&self, value: RunValue) {
+        self.0.lock().unwrap().insert(value.ty.id, value.slot);
+    }
+
+    pub(crate) fn insert<T: Send + Sync + 'static>(&self, value: T) {
+        let slot: Slot<T> = Arc::new(tokio::sync::RwLock::new(value));
         self.0.lock().unwrap().insert(TypeId::of::<T>(), slot);
     }
 
-    pub(crate) fn slot<T: Send + 'static>(&self) -> Option<Slot<T>> {
+    pub(crate) fn slot<T: Send + Sync + 'static>(&self) -> Option<Slot<T>> {
         let slot = self.0.lock().unwrap().get(&TypeId::of::<T>())?.clone();
-        slot.downcast::<tokio::sync::Mutex<T>>().ok()
+        slot.downcast::<tokio::sync::RwLock<T>>().ok()
     }
 }
 
@@ -496,7 +619,17 @@ pub(crate) fn check_steps(
     steps: &[crate::task::TaskStep],
     resources: Option<&Resources>,
 ) -> Result<(), crate::TaskError> {
-    let mut written: Vec<TypeRef> = Vec::new();
+    check_steps_with(task, steps, resources, &[])
+}
+
+/// [`check_steps`], with values that exist before the first step (`tasklet::testing`).
+pub(crate) fn check_steps_with(
+    task: &str,
+    steps: &[crate::task::TaskStep],
+    resources: Option<&Resources>,
+    provided: &[TypeRef],
+) -> Result<(), crate::TaskError> {
+    let mut written: Vec<TypeRef> = provided.to_vec();
     let mut opaque = false;
     for step in steps {
         match &step.signature {
@@ -541,29 +674,46 @@ pub mod __private {
     pub use chrono;
     pub use tokio;
 
-    /// The slot of an input value, or a failure naming the missing type.
-    pub fn input<T: Send + 'static>(ctx: &TaskContext) -> Result<Slot<T>, TaskStepStatusErr> {
+    /// The slot of an input value, or a failure naming the missing type. Retrying
+    /// cannot produce the value, so the failure is permanent.
+    pub fn input<T: Send + Sync + 'static>(
+        ctx: &TaskContext,
+    ) -> Result<Slot<T>, TaskStepStatusErr> {
         ctx.values().slot::<T>().ok_or_else(|| {
-            TaskStepStatusErr::error(format!(
+            TaskStepStatusErr::permanent(format!(
                 "missing input `{}`: no earlier step of this run produced it",
                 type_name::<T>()
             ))
         })
     }
 
-    /// Borrow a run value for the duration of a step. Steps run one after the other, so
-    /// the value is only ever locked twice when one step takes the same type in two
-    /// arguments (spelled differently, for example through an alias); that fails
+    /// Borrow a run value for reading for the duration of a step.
+    ///
+    /// Steps that change a value never run at the same time as other steps using it
+    /// (see [`TaskBuilder::parallel`](crate::TaskBuilder::parallel)), so the lock is only ever contended when one
+    /// step takes the same type in two arguments (spelled differently, for example
+    /// through an alias), or a hand-written signature leaves a type out. Both fail
     /// instead of waiting forever.
-    pub fn borrow<T: Send + 'static>(
+    pub fn borrow<T: Send + Sync + 'static>(
         slot: &Slot<T>,
-    ) -> Result<tokio::sync::MutexGuard<'_, T>, TaskStepStatusErr> {
-        slot.try_lock().map_err(|_| {
-            TaskStepStatusErr::error(format!(
-                "the value `{}` is borrowed twice by this step; a step can take each type once",
-                type_name::<T>()
-            ))
-        })
+    ) -> Result<tokio::sync::RwLockReadGuard<'_, T>, TaskStepStatusErr> {
+        slot.try_read().map_err(|_| conflict::<T>())
+    }
+
+    /// Borrow a run value for changing it for the duration of a step; see
+    /// [`borrow`](self::borrow).
+    pub fn borrow_mut<T: Send + Sync + 'static>(
+        slot: &Slot<T>,
+    ) -> Result<tokio::sync::RwLockWriteGuard<'_, T>, TaskStepStatusErr> {
+        slot.try_write().map_err(|_| conflict::<T>())
+    }
+
+    fn conflict<T>() -> TaskStepStatusErr {
+        TaskStepStatusErr::permanent(format!(
+            "the value `{}` is already borrowed: a step can take each type once, and a \
+             step that changes a value must declare it with `StepSignature::modifies`",
+            type_name::<T>()
+        ))
     }
 
     /// A registered resource, or a failure naming the missing type.
@@ -571,7 +721,7 @@ pub mod __private {
         ctx: &TaskContext,
     ) -> Result<Shared<T>, TaskStepStatusErr> {
         ctx.resource::<T>().ok_or_else(|| {
-            TaskStepStatusErr::error(format!(
+            TaskStepStatusErr::permanent(format!(
                 "missing resource `{}`: register it on the scheduler",
                 type_name::<T>()
             ))
@@ -619,10 +769,10 @@ mod tests {
         assert!(values.slot::<Conn>().is_none());
         values.insert(Conn(1));
         let slot = values.slot::<Conn>().unwrap();
-        assert_eq!(*slot.try_lock().unwrap(), Conn(1));
+        assert_eq!(*slot.try_read().unwrap(), Conn(1));
         // A new value of the same type replaces the old one.
         values.insert(Conn(2));
-        assert_eq!(*values.slot::<Conn>().unwrap().try_lock().unwrap(), Conn(2));
+        assert_eq!(*values.slot::<Conn>().unwrap().try_read().unwrap(), Conn(2));
     }
 
     #[test]

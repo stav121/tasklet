@@ -1,0 +1,5 @@
+error: `parallel` is set twice
+ --> tests/ui/task_flag_twice.rs:1:33
+  |
+1 | #[tasklet::task(once, parallel, parallel)]
+  |                                 ^^^^^^^^

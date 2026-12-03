@@ -1,0 +1,5 @@
+error: unknown argument `fast`; expected one of: cron, every_seconds, every_minutes, every_hours, hourly_at, daily_at, once, name, description, parallel, crate
+ --> tests/ui/task_unknown_flag.rs:1:23
+  |
+1 | #[tasklet::task(once, fast)]
+  |                       ^^^^

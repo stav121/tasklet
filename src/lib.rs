@@ -27,12 +27,17 @@
 //!   [`hourly_at`](TaskBuilder::hourly_at) and [`daily_at`](TaskBuilder::daily_at). The
 //!   scheduler sleeps until the next task is due, so runs start on their slot. An
 //!   [`OverlapPolicy`] decides what happens when a slot comes due during a run, and a
-//!   [`MissedRunPolicy`] what happens to a run that starts late.
+//!   [`MissedRunPolicy`] what happens to a run that starts late. [`TaskBuilder::once`]
+//!   and [`TaskBuilder::at`] run a task one time.
+//! * **Parallel steps.** [`TaskBuilder::parallel`] starts each step as soon as the steps
+//!   it depends on have finished; dependencies come from the steps'
+//!   [`StepSignature`](step::StepSignature)s.
 //! * **Concurrency limits.** Cap runs in progress with
 //!   [`TaskScheduler::max_concurrent_runs`], or per named pool with
 //!   [`TaskScheduler::add_pool`] and [`TaskBuilder::pool`].
 //! * **Runtime control.** Name a task with [`TaskBuilder::name`] and pause, resume,
-//!   trigger or remove it through a [`SchedulerHandle`], by id or by name. Add tasks to
+//!   trigger or remove it through a [`SchedulerHandle`], by id or by name, or cancel only
+//!   its current run with [`SchedulerHandle::cancel`]. Add tasks to
 //!   a running scheduler with a [`TaskSpawner`] from [`TaskScheduler::spawner`], or from
 //!   a [`TaskGenerator`].
 //! * **Graceful shutdown.** [`SchedulerHandle::shutdown`] or
@@ -45,7 +50,9 @@
 //!   ([`SchedulerHandle::history`]) and live step states
 //!   ([`SchedulerHandle::step_states`]), or subscribe to a stream of [`SchedulerEvent`]s
 //!   with [`SchedulerHandle::subscribe`]. With the `serde` feature, these types implement
-//!   `Serialize` and `Deserialize`.
+//!   `Serialize` and `Deserialize`. The `tracing` feature adds a span per run and per
+//!   step attempt, and the `metrics` feature records run and step counts and durations.
+//! * **Testing.** [`testing::TestRun`] runs a step, a pipeline or a task once in a test.
 //!
 //! Guides and the migration guide for each breaking release are in the
 //! [`docs` folder](https://github.com/stav121/tasklet/tree/main/docs) of the repository.
@@ -104,9 +111,13 @@ pub mod retry;
 mod scheduler;
 pub mod step;
 pub mod task;
+pub mod testing;
 
 #[cfg(test)]
+mod engine_tests;
+#[cfg(test)]
 mod step_tests;
+mod telemetry;
 
 pub use app::Scheduler;
 pub use blackboard::Blackboard;
@@ -278,7 +289,7 @@ extern crate self as tasklet;
 
 pub use task::{
     FinishReason, FinishReport, MissedRunPolicy, OverlapPolicy, RunOutcome, RunRecord, RunReport,
-    Status, StepState, StepStatus, Task, TaskContext,
+    RunTrigger, Status, StepState, StepStatus, Task, TaskContext,
 };
 
 /// Macro for consistent task-related logging
@@ -362,6 +373,9 @@ macro_rules! scheduler_log {
 #[cfg(all(doctest, feature = "macros", not(tarpaulin)))]
 #[doc = include_str!("../docs/macros.md")]
 pub struct MacrosGuide;
+#[cfg(all(doctest, feature = "macros", not(tarpaulin)))]
+#[doc = include_str!("../docs/testing.md")]
+pub struct TestingGuide;
 
 /// Compiles the Rust blocks of the tasks and steps guide as doctests.
 #[cfg(all(doctest, not(tarpaulin)))]

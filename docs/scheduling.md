@@ -43,6 +43,37 @@ its tasks share one timezone type, for example `TaskScheduler<chrono::Utc>` only
 A task whose schedule has no future slot (for example a fixed year in the past) leaves
 the scheduler right away with `FinishReason::Completed`.
 
+### One-shot tasks
+
+`once()` runs a task one time, as soon as the scheduler dispatches it. `at(time)` runs
+it one time at the given moment, in any timezone. Both replace a cron schedule set
+earlier on the builder (and a later `every` or helper replaces them), and both imply
+`repeat(1)`: the task leaves the scheduler after its run, whether it succeeded, failed
+or was cancelled.
+
+```rust
+use tasklet::task::TaskStepStatusOk::Success;
+use tasklet::TaskBuilder;
+
+// Warm a cache once at startup.
+let _startup = TaskBuilder::new(chrono::Utc)
+    .once()
+    .name("warm-cache")
+    .add_step("load", |_ctx| async { Ok(Success) })
+    .build();
+
+// Send a reminder in ten minutes.
+let _reminder = TaskBuilder::new(chrono::Utc)
+    .at(chrono::Utc::now() + chrono::Duration::minutes(10))
+    .add_step("send", |_ctx| async { Ok(Success) })
+    .build();
+```
+
+A time in the past runs at once, unless the task's `MissedRunPolicy` is `Skip` and the
+time is older than the grace period: then the run is skipped and the task leaves
+without running. One-shot tasks are useful with a `TaskSpawner`, to start a job from a
+running task or from outside the scheduler.
+
 ## How the scheduler loop runs
 
 `TaskScheduler::run()` sleeps until the next task is due, dispatches every due task, and

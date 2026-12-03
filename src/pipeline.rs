@@ -53,6 +53,7 @@ pub struct Pipeline {
     pub(crate) on_success: Option<Box<CallbackFn<RunReport>>>,
     pub(crate) on_failure: Option<Box<CallbackFn<RunReport>>>,
     pub(crate) on_finish: Option<Box<CallbackFn<FinishReport>>>,
+    pub(crate) parallel: bool,
 }
 
 impl Pipeline {
@@ -79,10 +80,12 @@ impl Pipeline {
         S: Step,
         P: Fn(&TaskContext) -> bool + Send + Sync + 'static,
     {
-        self.steps.push(TaskStep::from_step(Conditional {
+        let mut conditional = TaskStep::from_step(Conditional {
             step,
             predicate: Arc::new(predicate),
-        }));
+        });
+        conditional.conditional = true;
+        self.steps.push(conditional);
         self
     }
 
@@ -149,6 +152,13 @@ impl Pipeline {
     /// See [`TaskBuilder::pool`](crate::TaskBuilder::pool).
     pub fn pool(mut self, pool: &str) -> Self {
         self.pool = Some(pool.to_string());
+        self
+    }
+
+    /// Run steps as soon as the steps they depend on have finished; see
+    /// [`TaskBuilder::parallel`](crate::TaskBuilder::parallel).
+    pub fn parallel(mut self) -> Self {
+        self.parallel = true;
         self
     }
 

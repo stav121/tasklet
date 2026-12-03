@@ -7,22 +7,26 @@ use crate::errors::{TaskError, TaskResult};
 use crate::events::{SchedulerEvent, EVENT_CAPACITY};
 use crate::limits::Limiter;
 use crate::retry::RetryPolicy;
-use crate::step::{Resources, RunValues, Shared, Step, StepConfig, StepSignature};
+use crate::step::{
+    Resources, RunValue, RunValues, Shared, Step, StepConfig, StepSignature, TypeRef,
+};
+use crate::telemetry::RunTelemetry;
 use crate::{step_log, task_log};
 use chrono::TimeZone;
 use chrono::{DateTime, Utc};
 use cron::Schedule;
 use std::any::Any;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fmt::{self, Debug};
 use std::future::Future;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, Notify};
+use tokio::task::JoinSet;
 
 /// The default number of past [`RunRecord`]s kept per task.
 pub(crate) const DEFAULT_HISTORY_LIMIT: usize = 20;
@@ -62,8 +66,13 @@ pub enum TaskStepStatusOk {
 ///
 /// let fatal = TaskStepStatusErr::error_delete("configuration removed");
 /// assert!(fatal.is_fatal());
+///
+/// let permanent = TaskStepStatusErr::permanent("invalid input");
+/// assert!(!permanent.is_retryable());
+/// assert!(!permanent.is_fatal());
 /// ```
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum TaskStepStatusErr {
     /// The step failed. It is retried under the task's [`RetryPolicy`], if any; after
     /// the last attempt the run fails and the task stays scheduled.
@@ -71,6 +80,11 @@ pub enum TaskStepStatusErr {
     /// The step failed and the task has to be removed from the scheduler. Retries are
     /// skipped.
     ErrorDelete(String),
+    /// The step failed in a way retrying cannot fix, such as invalid input or a missing
+    /// value. The step is not retried; the run fails (or, for an
+    /// [`optional`](crate::TaskBuilder::optional) step, continues) and the task stays
+    /// scheduled.
+    Permanent(String),
 }
 
 impl TaskStepStatusErr {
@@ -84,16 +98,29 @@ impl TaskStepStatusErr {
         TaskStepStatusErr::ErrorDelete(reason.into())
     }
 
+    /// A failure that is not retried; the task stays scheduled.
+    pub fn permanent(reason: impl Into<String>) -> Self {
+        TaskStepStatusErr::Permanent(reason.into())
+    }
+
     /// The failure's reason.
     pub fn reason(&self) -> &str {
         match self {
-            TaskStepStatusErr::Error(reason) | TaskStepStatusErr::ErrorDelete(reason) => reason,
+            TaskStepStatusErr::Error(reason)
+            | TaskStepStatusErr::ErrorDelete(reason)
+            | TaskStepStatusErr::Permanent(reason) => reason,
         }
     }
 
     /// Whether the failure removes the task ([`ErrorDelete`](Self::ErrorDelete)).
     pub fn is_fatal(&self) -> bool {
         matches!(self, TaskStepStatusErr::ErrorDelete(_))
+    }
+
+    /// Whether the step may be retried after this failure: only
+    /// [`Error`](Self::Error) is.
+    pub fn is_retryable(&self) -> bool {
+        matches!(self, TaskStepStatusErr::Error(_))
     }
 }
 
@@ -232,24 +259,59 @@ impl TaskContext {
     ///     })
     ///     .build();
     /// ```
-    pub fn set_value<V: Send + 'static>(&self, value: V) {
+    pub fn set_value<V: Send + Sync + 'static>(&self, value: V) {
         self.values.insert(value);
     }
 
     /// A clone of the run's value of type `V`, if an earlier step stored one and no
-    /// step is borrowing it right now.
-    pub fn value<V: Clone + Send + 'static>(&self) -> Option<V> {
+    /// step is changing it right now.
+    pub fn value<V: Clone + Send + Sync + 'static>(&self) -> Option<V> {
         self.with_value(|value: &V| value.clone())
     }
 
     /// Call `f` with a reference to the run's value of type `V`, if an earlier step
-    /// stored one and no step is borrowing it right now. Useful in
+    /// stored one and no step is changing it right now. Useful in
     /// [`step_if`](crate::TaskBuilder::step_if) conditions for values that are not
     /// `Clone`.
-    pub fn with_value<V: Send + 'static, R>(&self, f: impl FnOnce(&V) -> R) -> Option<R> {
+    pub fn with_value<V: Send + Sync + 'static, R>(&self, f: impl FnOnce(&V) -> R) -> Option<R> {
         let slot = self.values.slot::<V>()?;
-        let guard = slot.try_lock().ok()?;
+        let guard = slot.try_read().ok()?;
         Some(f(&guard))
+    }
+
+    /// The run's value of the given type, without naming the type: for code that moves
+    /// values between tasks, such as an orchestrator handing one task's outputs to the
+    /// next. The returned [`RunValue`] shares the value; it is not a copy.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tasklet::step::{RunValue, TypeRef};
+    /// use tasklet::task::TaskStepStatusOk::Success;
+    ///
+    /// struct Rows(Vec<u32>);
+    ///
+    /// let _task = tasklet::TaskBuilder::new(chrono::Utc)
+    ///     .every_minutes(1)
+    ///     .add_step("seed", |ctx| async move {
+    ///         ctx.set_erased_value(RunValue::new(Rows(vec![1, 2])));
+    ///         Ok(Success)
+    ///     })
+    ///     .add_step("read", |ctx| async move {
+    ///         let rows = ctx.erased_value(&TypeRef::of::<Rows>()).unwrap();
+    ///         assert_eq!(rows.with(|r: &Rows| r.0.len()), Some(2));
+    ///         Ok(Success)
+    ///     })
+    ///     .build();
+    /// ```
+    pub fn erased_value(&self, ty: &TypeRef) -> Option<RunValue> {
+        self.values.get_erased(ty)
+    }
+
+    /// Store a [`RunValue`] for later steps of the run, replacing any value of the same
+    /// type. Steps read it like any other value, by its type.
+    pub fn set_erased_value(&self, value: RunValue) {
+        self.values.insert_erased(value);
     }
 
     /// The scheduler resource of type `R`, if one was registered with
@@ -264,9 +326,10 @@ impl TaskContext {
         &self.values
     }
 
-    /// Whether the task is being stopped, because it was removed through
-    /// [`SchedulerHandle::remove`](crate::SchedulerHandle::remove) or the scheduler is
-    /// shutting down.
+    /// Whether the run is being stopped: it was cancelled through
+    /// [`SchedulerHandle::cancel`](crate::SchedulerHandle::cancel), its task was removed
+    /// through [`SchedulerHandle::remove`](crate::SchedulerHandle::remove), or the
+    /// scheduler is shutting down.
     ///
     /// A long-running step should check this (or await [`cancelled`](Self::cancelled))
     /// and return early. The scheduler waits for the step up to its
@@ -365,28 +428,102 @@ fn panic_message(payload: &(dyn Any + Send)) -> String {
     }
 }
 
-/// Invoke a step and await it, converting a panic (while creating or polling the
-/// future) into a retryable [`TaskStepStatusErr::Error`].
-async fn call_step(
+/// Start one attempt of a step. The returned future owns everything it needs, and a
+/// panic while creating or polling the step's future becomes a retryable
+/// [`TaskStepStatusErr::Error`].
+fn start_step(
     function: &mut Box<ExecutableFn>,
     ctx: TaskContext,
-) -> Result<TaskStepStatusOk, TaskStepStatusErr> {
-    let future = match catch_unwind(AssertUnwindSafe(|| function(ctx))) {
-        Ok(future) => future,
-        Err(payload) => {
-            return Err(TaskStepStatusErr::Error(format!(
+) -> impl Future<Output = Result<TaskStepStatusOk, TaskStepStatusErr>> + Send + 'static {
+    let created = catch_unwind(AssertUnwindSafe(|| function(ctx)));
+    async move {
+        let outcome = match created {
+            Ok(future) => CatchUnwind(future).await,
+            Err(payload) => Err(payload),
+        };
+        outcome.unwrap_or_else(|payload| {
+            Err(TaskStepStatusErr::Error(format!(
                 "step panicked: {}",
                 panic_message(payload.as_ref())
             )))
-        }
-    };
-    match CatchUnwind(future).await {
-        Ok(result) => result,
-        Err(payload) => Err(TaskStepStatusErr::Error(format!(
-            "step panicked: {}",
-            panic_message(payload.as_ref())
-        ))),
+        })
     }
+}
+
+/// For each step, the earlier steps it has to wait for.
+///
+/// One after the other unless `parallel` is set. In a parallel task a step waits for
+/// every earlier step it shares a value type with when either of them writes or changes
+/// that value (see [`StepSignature::depends_on`]); a step without a signature may touch
+/// anything, so it waits for every earlier step and every later step waits for it. A
+/// `step_if` step waits for every earlier step, because its condition may read any
+/// value; later steps depend on it through its signature as usual.
+pub(crate) fn step_dependencies(steps: &[TaskStep], parallel: bool) -> Vec<Vec<usize>> {
+    (0..steps.len())
+        .map(|index| {
+            if !parallel {
+                return index.checked_sub(1).into_iter().collect();
+            }
+            (0..index)
+                .filter(|&earlier| {
+                    if steps[index].conditional {
+                        return true;
+                    }
+                    match (&steps[index].signature, &steps[earlier].signature) {
+                        (Some(signature), Some(other)) => signature.depends_on(other),
+                        _ => true,
+                    }
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// Where a step is within a run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// Not started.
+    Pending,
+    /// An attempt is running or waiting out a retry backoff.
+    Active,
+    /// Reached its final state.
+    Done,
+}
+
+/// What a step's spawned work reports back to the run.
+enum Message {
+    /// An attempt finished; `timed_out` is set when it hit its timeout.
+    Attempt {
+        index: usize,
+        attempt: u32,
+        result: Result<TaskStepStatusOk, TaskStepStatusErr>,
+        timed_out: Option<Duration>,
+    },
+    /// The backoff before attempt `attempt` is over (or was cut short by a stop).
+    Backoff { index: usize, attempt: u32 },
+}
+
+impl Message {
+    fn index(&self) -> usize {
+        match self {
+            Message::Attempt { index, .. } | Message::Backoff { index, .. } => *index,
+        }
+    }
+}
+
+/// The per-run values every attempt's [`TaskContext`] is built from.
+struct RunScope {
+    run_id: usize,
+    task_id: usize,
+    task_name: Option<Arc<str>>,
+    blackboard: Blackboard,
+    run_store: Blackboard,
+    values: RunValues,
+    resources: Resources,
+    cancel: CancelToken,
+    timeout: Option<Duration>,
+    retry: Option<RetryPolicy>,
+    telemetry: RunTelemetry,
 }
 
 /// A task step.
@@ -404,6 +541,9 @@ pub struct TaskStep {
     /// Whether a failure of this step is recorded as `HadErrors` instead of failing
     /// the run.
     pub(crate) optional: bool,
+    /// Whether the step was added with `step_if`. Its condition can read any value, so
+    /// in a parallel task it waits for every earlier step.
+    pub(crate) conditional: bool,
 }
 
 impl fmt::Display for TaskStep {
@@ -440,6 +580,7 @@ impl TaskStep {
             signature: None,
             config: StepConfig::default(),
             optional: false,
+            conditional: false,
         }
     }
 
@@ -467,6 +608,7 @@ impl TaskStep {
             signature: None,
             config: StepConfig::default(),
             optional: false,
+            conditional: false,
         }
     }
 
@@ -478,6 +620,7 @@ impl TaskStep {
             config: step.config(),
             function: Box::new(move |ctx| step.call(ctx)),
             optional: false,
+            conditional: false,
         }
     }
 }
@@ -550,6 +693,53 @@ pub struct StepState {
     pub attempts: u32,
     /// The reason of the step's most recent failed attempt in that run, if any.
     pub error: Option<String>,
+    /// When the step's first attempt in that run started (UTC); `None` if it did not
+    /// start.
+    pub started_at: Option<DateTime<Utc>>,
+    /// When the step reached its final state in that run (UTC); `None` while it is
+    /// pending or running, and for steps that never started.
+    pub finished_at: Option<DateTime<Utc>>,
+}
+
+impl StepState {
+    /// How long the step took in its run, from the start of its first attempt to its
+    /// final state, including retries and backoff. `None` until it has finished, and
+    /// for steps that never started.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tasklet::StepStatus;
+    /// # use tasklet::task::StepState;
+    /// # fn check(state: &StepState) {
+    /// if state.status == StepStatus::Succeeded {
+    ///     println!("took {:?}", state.duration());
+    /// }
+    /// # }
+    /// ```
+    pub fn duration(&self) -> Option<Duration> {
+        elapsed(self.started_at?, self.finished_at?)
+    }
+}
+
+/// The time from `start` to `end`, or `None` if the clock went backwards.
+fn elapsed(start: DateTime<Utc>, end: DateTime<Utc>) -> Option<Duration> {
+    end.signed_duration_since(start).to_std().ok()
+}
+
+/// What started a run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub enum RunTrigger {
+    /// The task's schedule came due.
+    #[default]
+    Scheduled,
+    /// Requested through [`SchedulerHandle::trigger`](crate::SchedulerHandle::trigger).
+    Triggered,
+    /// A run that was requested, or came due, while the previous run was in progress,
+    /// and ran after it ([`OverlapPolicy::Queue`], or a trigger during a run).
+    Queued,
 }
 
 /// The outcome of a single task run, recorded in the task's [`RunRecord`] history.
@@ -565,7 +755,9 @@ pub enum RunOutcome {
     Failed,
     /// A step requested force-removal of the task.
     ForceRemoved,
-    /// The run was interrupted because the task was removed or the scheduler shut down.
+    /// The run was interrupted: it was cancelled through
+    /// [`SchedulerHandle::cancel`](crate::SchedulerHandle::cancel), the task was removed,
+    /// or the scheduler shut down.
     Cancelled,
 }
 
@@ -582,17 +774,23 @@ pub struct RunRecord {
     pub finished_at: Option<DateTime<Utc>>,
     /// The run's outcome; `None` while the run is still in progress.
     pub outcome: Option<RunOutcome>,
-    /// The total number of step attempts made during the run (including retries).
+    /// The total number of step attempts made during the run, summed over all steps and
+    /// including retries: a successful run of two steps reports 2.
     pub attempts: usize,
     /// The reason of the failure that ended the run, if a step failed.
     pub error: Option<String>,
     /// The index of the step that failed, if any.
     pub failed_step: Option<usize>,
+    /// What started the run.
+    pub trigger: RunTrigger,
+    /// The schedule slot the run was for (UTC). Set for scheduled runs; `None` for
+    /// triggered and queued runs.
+    pub scheduled_for: Option<DateTime<Utc>>,
 }
 
 impl RunRecord {
     /// A record for a run that has just started.
-    pub(crate) fn started(run_id: usize, started_at: DateTime<Utc>) -> Self {
+    pub(crate) fn started(run_id: usize, started_at: DateTime<Utc>, info: RunInfo) -> Self {
         RunRecord {
             run_id,
             started_at,
@@ -601,8 +799,31 @@ impl RunRecord {
             attempts: 0,
             error: None,
             failed_step: None,
+            trigger: info.trigger,
+            scheduled_for: info.scheduled_for,
         }
     }
+
+    /// How long the run took. `None` while it is in progress.
+    pub fn duration(&self) -> Option<Duration> {
+        elapsed(self.started_at, self.finished_at?)
+    }
+
+    /// How late the run started compared with its schedule slot: the time spent waiting
+    /// for a concurrency permit, for a previous run to finish, or for a busy or
+    /// suspended process. `None` for runs without a slot (see
+    /// [`scheduled_for`](Self::scheduled_for)); zero if it started early.
+    pub fn delay(&self) -> Option<Duration> {
+        let slot = self.scheduled_for?;
+        Some(elapsed(slot, self.started_at).unwrap_or(Duration::ZERO))
+    }
+}
+
+/// What started a run and the slot it was for, handed from the driver to the run.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct RunInfo {
+    pub(crate) trigger: RunTrigger,
+    pub(crate) scheduled_for: Option<DateTime<Utc>>,
 }
 
 /// The result of one run, handed to the [`on_success`](crate::TaskBuilder::on_success)
@@ -736,16 +957,35 @@ pub(crate) struct SchedulerLinks {
     pub(crate) limiter: Arc<Limiter>,
     /// Resources registered on the scheduler, handed to steps by type.
     pub(crate) resources: Resources,
+    /// The scheduler's grace period in nanoseconds, shared so a later
+    /// [`grace_period`](crate::TaskScheduler::grace_period) call reaches every task.
+    pub(crate) grace_nanos: Arc<AtomicU64>,
+}
+
+impl SchedulerLinks {
+    /// How long a cancelled run's steps get to stop before they are aborted.
+    pub(crate) fn grace(&self) -> Duration {
+        Duration::from_nanos(self.grace_nanos.load(Ordering::SeqCst))
+    }
+
+    /// Set the grace period.
+    pub(crate) fn set_grace(&self, grace: Duration) {
+        let nanos = u64::try_from(grace.as_nanos()).unwrap_or(u64::MAX);
+        self.grace_nanos.store(nanos, Ordering::SeqCst);
+    }
 }
 
 impl Default for SchedulerLinks {
     fn default() -> Self {
-        SchedulerLinks {
+        let links = SchedulerLinks {
             events: broadcast::channel(EVENT_CAPACITY).0,
             wake: Arc::new(Notify::new()),
             limiter: Arc::new(Limiter::default()),
             resources: Resources::default(),
-        }
+            grace_nanos: Arc::new(AtomicU64::new(0)),
+        };
+        links.set_grace(crate::scheduler::DEFAULT_GRACE_PERIOD);
+        links
     }
 }
 
@@ -796,6 +1036,8 @@ pub(crate) struct TaskShared {
     removal_reported: AtomicBool,
     /// Cancelled when the task is being stopped.
     pub(crate) cancel: CancelToken,
+    /// The token of the run in progress, if any; cancelling it stops that run only.
+    pub(crate) run_cancel: Mutex<Option<CancelToken>>,
     /// Links back to the owning scheduler.
     pub(crate) links: SchedulerLinks,
 }
@@ -839,6 +1081,7 @@ impl TaskShared {
             stop_reason: Mutex::new(None),
             removal_reported: AtomicBool::new(false),
             cancel: task.cancel.clone(),
+            run_cancel: Mutex::new(None),
             links,
         }
     }
@@ -877,7 +1120,7 @@ impl TaskShared {
 
     /// Record the start of a run and return its run id. Trims the history to the
     /// configured limit.
-    fn start_run(&self, started_at: DateTime<Utc>) -> usize {
+    fn start_run(&self, started_at: DateTime<Utc>, info: RunInfo) -> usize {
         let run_id = self.run_seq.fetch_add(1, Ordering::SeqCst);
         self.runs.fetch_add(1, Ordering::SeqCst);
         let mut history = self.history.lock().unwrap();
@@ -886,7 +1129,7 @@ impl TaskShared {
         }
         // A `history_limit` of zero disables history entirely.
         if self.history_limit > 0 {
-            history.push_back(RunRecord::started(run_id, started_at));
+            history.push_back(RunRecord::started(run_id, started_at, info));
         }
         run_id
     }
@@ -894,7 +1137,7 @@ impl TaskShared {
     /// Open a run record as a real run would, for tests outside this module.
     #[cfg(test)]
     pub(crate) fn start_run_for_test(&self) -> usize {
-        self.start_run(Utc::now())
+        self.start_run(Utc::now(), RunInfo::default())
     }
 
     /// Replace the in-progress record of a run with its final version.
@@ -924,6 +1167,36 @@ impl TaskShared {
     }
 }
 
+/// When a task runs: on a cron schedule, once as soon as possible, or once at a time.
+#[derive(Debug, Clone)]
+pub(crate) enum Timing {
+    /// Every slot of a cron schedule.
+    Cron(Box<Schedule>),
+    /// Once, as soon as the scheduler dispatches it.
+    Once,
+    /// Once, at the given time.
+    At(DateTime<Utc>),
+}
+
+impl Timing {
+    /// The first slot, when the task is initialized.
+    pub(crate) fn first<T: TimeZone>(&self, timezone: &T) -> Option<DateTime<T>> {
+        match self {
+            Timing::Cron(schedule) => schedule.upcoming(timezone.clone()).next(),
+            Timing::Once => Some(Utc::now().with_timezone(timezone)),
+            Timing::At(at) => Some(at.with_timezone(timezone)),
+        }
+    }
+
+    /// The next slot after a run or a skipped slot. One-shot timings have none.
+    pub(crate) fn next<T: TimeZone>(&self, timezone: &T) -> Option<DateTime<T>> {
+        match self {
+            Timing::Cron(schedule) => schedule.upcoming(timezone.clone()).next(),
+            Timing::Once | Timing::At(_) => None,
+        }
+    }
+}
+
 /// A structure that contains the basic information of the job.
 pub struct Task<T>
 where
@@ -931,8 +1204,20 @@ where
 {
     /// Task's executable tasks.
     pub(crate) steps: Vec<TaskStep>,
-    /// The execution schedule.
-    pub(crate) schedule: Schedule,
+    /// When the task runs.
+    pub(crate) timing: Timing,
+    /// Whether steps run as soon as the steps they depend on have finished, instead of
+    /// one after the other.
+    pub(crate) parallel: bool,
+    /// What started the next run and the slot it is for; set by the driver.
+    pub(crate) run_info: RunInfo,
+    /// Values to start the next run with instead of an empty store (`tasklet::testing`).
+    pub(crate) seed_values: Option<RunValues>,
+    /// Resources to use instead of the scheduler's (`tasklet::testing`).
+    pub(crate) resources_override: Option<Resources>,
+    /// The cancellation token for the next run, created by the driver before it waits
+    /// for a concurrency permit so the run can be cancelled while it waits.
+    pub(crate) next_run_cancel: Option<CancelToken>,
     /// Total number of executions, if `None` then it will run forever.
     pub(crate) repeats: Option<usize>,
     /// (Optional) Task's description.
@@ -1046,7 +1331,12 @@ where
 
         Ok(Task {
             steps: Vec::new(),
-            schedule,
+            timing: Timing::Cron(Box::new(schedule)),
+            parallel: false,
+            run_info: RunInfo::default(),
+            seed_values: None,
+            resources_override: None,
+            next_run_cancel: None,
             description: match description {
                 Some(s) => s.to_string(),
                 None => "-".to_string(),
@@ -1157,7 +1447,19 @@ where
     ///
     /// * schedule  - The schedule.
     pub(crate) fn set_schedule(&mut self, schedule: Schedule) -> &mut Task<T> {
-        self.schedule = schedule;
+        self.timing = Timing::Cron(Box::new(schedule));
+        self
+    }
+
+    /// Replace the timing (cron, once or at).
+    pub(crate) fn set_timing(&mut self, timing: Timing) -> &mut Task<T> {
+        self.timing = timing;
+        self
+    }
+
+    /// Run independent steps at the same time.
+    pub(crate) fn set_parallel(&mut self, parallel: bool) -> &mut Task<T> {
+        self.parallel = parallel;
         self
     }
 
@@ -1223,6 +1525,8 @@ where
                 status: StepStatus::Pending,
                 attempts: 0,
                 error: None,
+                started_at: None,
+                finished_at: None,
             })
             .collect();
     }
@@ -1292,7 +1596,7 @@ where
         task_log!(self.task_id, log::Level::Debug, "Initializing");
         // Seed the step snapshot so observers see the step list before the first run.
         self.reset_step_states();
-        match self.schedule.upcoming(self.timezone.clone()).next() {
+        match self.timing.first(&self.timezone) {
             Some(next) => {
                 self.next_exec = Some(next);
                 self.status = Status::Scheduled;
@@ -1354,10 +1658,12 @@ where
     /// Reschedule the task and fire `on_finish` if it has just reached a terminal state
     /// (`Finished` or `ForceRemoved`).
     ///
-    /// After a cancelled run nothing changes: the task is being stopped, and its driver
-    /// fires `on_finish` with the stop reason instead of `Completed`.
+    /// When the task is being stopped nothing changes: its driver fires `on_finish`
+    /// with the stop reason instead of `Completed`. A run cancelled on its own (through
+    /// [`SchedulerHandle::cancel`](crate::SchedulerHandle::cancel)) is rescheduled like
+    /// any other.
     pub(crate) async fn reschedule_and_notify(&mut self) {
-        if self.run_cancelled {
+        if self.run_cancelled && self.cancel.is_cancelled() {
             return;
         }
         let _ = self.reschedule(); // status is updated in place; the result is redundant
@@ -1426,9 +1732,12 @@ where
     /// Whether a scheduled slot came due after `since` and no later than now. Used after
     /// a run to detect a slot that passed while the run was in progress.
     pub(crate) fn slot_passed_since(&self, since: &DateTime<Utc>) -> bool {
+        let Timing::Cron(schedule) = &self.timing else {
+            return false;
+        };
         let since = since.with_timezone(&self.timezone);
         let now = Utc::now().with_timezone(&self.timezone);
-        self.schedule
+        schedule
             .after(&since)
             .next()
             .is_some_and(|slot| slot <= now)
@@ -1437,7 +1746,7 @@ where
     /// Move to the next future slot without running, as the [`MissedRunPolicy`]
     /// requires. Retires the task (and fires `on_finish`) if there is none.
     pub(crate) async fn skip_to_next_slot(&mut self) {
-        match self.schedule.upcoming(self.timezone.clone()).next() {
+        match self.timing.next(&self.timezone) {
             Some(next) => self.next_exec = Some(next),
             None => {
                 self.status = Status::Finished;
@@ -1465,10 +1774,7 @@ where
                     self.description
                 );
                 let started_at = Utc::now();
-                // Snapshot the timeout / retry configuration before borrowing
-                // `self.steps` mutably below.
-                let task_timeout = self.timeout;
-                let task_retry = self.retry_policy.clone();
+                let info = self.run_info;
 
                 // Rebuild the per-step snapshot for this run.
                 self.reset_step_states();
@@ -1476,261 +1782,292 @@ where
                 // Stream the fresh (all-pending) snapshot so observers see the run begin.
                 self.publish_steps();
 
-                // A fresh per-run store for step-to-step data flow, plus the task
-                // identity captured once so building each attempt's context is cheap.
-                let run_store = Blackboard::new();
-                let values = RunValues::default();
-                let resources = self
-                    .sink
-                    .as_ref()
-                    .map(|shared| shared.links.resources.clone())
-                    .unwrap_or_default();
-                let task_name: Option<Arc<str>> = self.name.as_deref().map(Arc::from);
-                let task_id = self.task_id;
-                let blackboard = self.blackboard.clone();
-                let cancel = self.cancel.clone();
+                // The run's own cancellation token: cancelled when the task is stopped,
+                // and on its own through `SchedulerHandle::cancel`.
+                let cancel = self
+                    .next_run_cancel
+                    .take()
+                    .unwrap_or_else(|| self.cancel.child());
+                if let Some(shared) = &self.sink {
+                    *shared.run_cancel.lock().unwrap() = Some(cancel.clone());
+                }
+                let scope = RunScope {
+                    run_id,
+                    task_id: self.task_id,
+                    task_name: self.name.as_deref().map(Arc::from),
+                    blackboard: self.blackboard.clone(),
+                    run_store: Blackboard::new(),
+                    values: self.seed_values.take().unwrap_or_default(),
+                    resources: match &self.resources_override {
+                        Some(resources) => resources.clone(),
+                        None => self
+                            .sink
+                            .as_ref()
+                            .map(|shared| shared.links.resources.clone())
+                            .unwrap_or_default(),
+                    },
+                    cancel: cancel.clone(),
+                    timeout: self.timeout,
+                    retry: self.retry_policy.clone(),
+                    telemetry: RunTelemetry::start(
+                        self.task_id,
+                        self.name.as_deref(),
+                        run_id,
+                        &info,
+                    ),
+                };
+                // How long steps get to stop after the run is cancelled before they are
+                // aborted. Without a scheduler (a task driven directly) nothing is aborted.
+                let grace = self.sink.as_ref().map(|shared| shared.links.grace());
 
+                let deps = step_dependencies(&self.steps, self.parallel);
+                let count = self.steps.len();
+                let mut phase = vec![Phase::Pending; count];
+                let mut set: JoinSet<Message> = JoinSet::new();
+                let mut in_flight: HashMap<tokio::task::Id, usize> = HashMap::new();
                 let mut attempts_total: usize = 0;
+                // The first step failure that ended the run, and whether it was fatal.
                 let mut failure: Option<(usize, String)> = None;
-                let mut stopped = false;
-                // Iterate by index so `self` is free between step invocations, letting us
-                // stream each transition to the shared cell as it happens.
-                for index in 0..self.steps.len() {
-                    if stopped {
+                let mut fatal = false;
+                // Once a step has failed, no further step starts.
+                let mut halted = false;
+                let mut cancel_seen = false;
+                let mut abort_at: Option<Pin<Box<tokio::time::Sleep>>> = None;
+
+                loop {
+                    // Start every pending step whose dependencies have all finished.
+                    if !halted {
+                        for index in 0..count {
+                            if phase[index] != Phase::Pending
+                                || !deps[index].iter().all(|&dep| phase[dep] == Phase::Done)
+                            {
+                                continue;
+                            }
+                            if cancel.is_cancelled() {
+                                // Steps that never start are marked below.
+                                self.run_cancelled = true;
+                                break;
+                            }
+                            phase[index] = Phase::Active;
+                            attempts_total += 1;
+                            self.launch(&scope, &mut set, &mut in_flight, index, 1);
+                        }
+                    }
+                    if set.is_empty() {
                         break;
                     }
-                    // The description is fixed per step; capture it for logging so we do
-                    // not hold a borrow of `self.steps` across the awaited step future.
+
+                    let joined = tokio::select! {
+                        biased;
+                        joined = set.join_next_with_id() => joined,
+                        _ = cancel.cancelled(), if !cancel_seen => {
+                            cancel_seen = true;
+                            // Only a run cancelled on its own is aborted here. When the
+                            // whole task is stopped, the scheduler applies the grace
+                            // period to the task's driver instead.
+                            if let (Some(grace), false) = (grace, self.cancel.is_cancelled()) {
+                                abort_at = Some(Box::pin(tokio::time::sleep(grace)));
+                            }
+                            continue;
+                        }
+                        _ = async { abort_at.as_mut().unwrap().await }, if abort_at.is_some() => {
+                            abort_at = None;
+                            set.abort_all();
+                            continue;
+                        }
+                    };
+                    let Some(joined) = joined else { break };
+                    let (index, message) = match joined {
+                        Ok((id, message)) => {
+                            in_flight.remove(&id);
+                            (message.index(), message)
+                        }
+                        Err(join_error) => {
+                            // Aborted after the grace period: the step ignored the stop.
+                            let Some(index) = in_flight.remove(&join_error.id()) else {
+                                continue;
+                            };
+                            step_log!(
+                                self.task_id,
+                                index,
+                                log::Level::Warn,
+                                "Did not stop within the grace period, aborted - {}",
+                                self.steps[index]
+                            );
+                            self.run_cancelled = true;
+                            self.finish_step(&scope, index, StepStatus::Cancelled);
+                            phase[index] = Phase::Done;
+                            continue;
+                        }
+                    };
                     let step_desc = self.steps[index].to_string();
-                    // A step's own timeout and retry policy replace the task's.
-                    let optional = self.steps[index].optional;
-                    let timeout = self.steps[index].config.timeout_value().or(task_timeout);
+
+                    let (attempt, result) = match message {
+                        Message::Backoff { attempt, .. } => {
+                            if cancel.is_cancelled() {
+                                step_log!(
+                                    self.task_id,
+                                    index,
+                                    log::Level::Info,
+                                    "Not retried, the run is being stopped - {}",
+                                    step_desc
+                                );
+                                self.run_cancelled = true;
+                                self.finish_step(&scope, index, StepStatus::Cancelled);
+                                phase[index] = Phase::Done;
+                            } else {
+                                attempts_total += 1;
+                                self.launch(&scope, &mut set, &mut in_flight, index, attempt);
+                            }
+                            continue;
+                        }
+                        Message::Attempt {
+                            attempt,
+                            result,
+                            timed_out,
+                            ..
+                        } => {
+                            if let Some(duration) = timed_out {
+                                step_log!(
+                                    self.task_id,
+                                    index,
+                                    log::Level::Warn,
+                                    "Timed out after {:?} - {}",
+                                    duration,
+                                    step_desc
+                                );
+                            }
+                            (attempt, result)
+                        }
+                    };
+
+                    let err = match result {
+                        Ok(status) => {
+                            let (status, what) = match status {
+                                TaskStepStatusOk::Success => {
+                                    (StepStatus::Succeeded, "Executed successfully")
+                                }
+                                TaskStepStatusOk::HadErrors => {
+                                    (StepStatus::HadErrors, "Executed with non-fatal errors")
+                                }
+                                TaskStepStatusOk::Skipped => (StepStatus::Skipped, "Skipped"),
+                            };
+                            step_log!(
+                                self.task_id,
+                                index,
+                                log::Level::Debug,
+                                "{} - {}",
+                                what,
+                                step_desc
+                            );
+                            self.finish_step(&scope, index, status);
+                            phase[index] = Phase::Done;
+                            continue;
+                        }
+                        Err(err) => err,
+                    };
+
+                    self.step_states[index].error = Some(err.reason().to_string());
+                    if !err.is_fatal() && cancel.is_cancelled() {
+                        // A step that gives up because the run is being stopped is
+                        // interrupted, not failed: no retry and no `on_failure`.
+                        step_log!(
+                            self.task_id,
+                            index,
+                            log::Level::Info,
+                            "Stopped early, the run is being stopped: {} - {}",
+                            err,
+                            step_desc
+                        );
+                        self.run_cancelled = true;
+                        self.finish_step(&scope, index, StepStatus::Cancelled);
+                        phase[index] = Phase::Done;
+                        continue;
+                    }
                     let retry = self.steps[index]
                         .config
                         .retry_value()
                         .cloned()
-                        .or_else(|| task_retry.clone());
+                        .or_else(|| scope.retry.clone());
                     let max_attempts = 1 + retry.as_ref().map(|r| r.max_retries).unwrap_or(0);
-                    // Attempt the step, retrying `Error` failures and timeouts according
-                    // to the retry policy. `ErrorDelete`, success and cancellation all end
-                    // the attempt loop.
-                    let mut attempt: u32 = 0;
-                    loop {
-                        if cancel.is_cancelled() {
-                            step_log!(
-                                self.task_id,
-                                index,
-                                log::Level::Info,
-                                "Not started, the task is being stopped - {}",
-                                step_desc
-                            );
-                            self.step_states[index].status = StepStatus::Cancelled;
-                            self.run_cancelled = true;
-                            if attempt > 0 {
-                                // Stopped during a retry backoff: the step had started.
-                                self.publish_steps();
-                                self.emit_step_finished(run_id, index);
-                            }
-                            stopped = true;
-                            break;
-                        }
-                        attempt += 1;
-                        attempts_total += 1;
-                        self.step_states[index].status = StepStatus::Running;
-                        self.step_states[index].attempts = attempt;
+                    if err.is_fatal() {
+                        step_log!(
+                            self.task_id,
+                            index,
+                            log::Level::Error,
+                            "Execution failed and task is marked for deletion: {} - {}",
+                            err,
+                            step_desc
+                        );
+                        fatal = true;
+                    } else if err.is_retryable() && (attempt as usize) < max_attempts {
+                        // `retry` is `Some` here: `max_attempts > 1` only with a policy.
+                        let delay = retry.as_ref().unwrap().jittered_delay(attempt - 1);
+                        step_log!(
+                            self.task_id,
+                            index,
+                            log::Level::Warn,
+                            "Execution failed, retrying (attempt {}/{}) after {:?}: {} - {}",
+                            attempt,
+                            max_attempts,
+                            delay,
+                            err,
+                            step_desc
+                        );
                         self.publish_steps();
-                        self.emit(SchedulerEvent::StepStarted {
-                            task_id,
-                            task_name: self.name.clone(),
-                            run_id,
-                            step_index: index,
-                            attempt,
+                        let cancel = cancel.clone();
+                        let handle = set.spawn(async move {
+                            if !delay.is_zero() {
+                                // A stop request cuts the backoff short.
+                                tokio::select! {
+                                    _ = tokio::time::sleep(delay) => {}
+                                    _ = cancel.cancelled() => {}
+                                }
+                            }
+                            Message::Backoff {
+                                index,
+                                attempt: attempt + 1,
+                            }
                         });
-
-                        // The context handed to the step for this attempt. Cheap to
-                        // build: the stores are `Arc`-backed clones and the name is a
-                        // shared `Arc<str>`.
-                        let ctx = TaskContext {
-                            task_id,
-                            task_name: task_name.clone(),
-                            run_id,
-                            step_index: index,
-                            attempt,
-                            blackboard: blackboard.clone(),
-                            run_store: run_store.clone(),
-                            values: values.clone(),
-                            resources: resources.clone(),
-                            cancel: cancel.clone(),
-                        };
-
-                        // Run the step, optionally bounded by the configured timeout.
-                        // A timeout is treated as a (retryable) `Error`. Producing the
-                        // step future borrows `self.steps[index]` only until it returns;
-                        // the boxed future is `'static`, so no borrow is held across the
-                        // await and `self` is free afterwards.
-                        let result = match timeout {
-                            Some(duration) => {
-                                match tokio::time::timeout(
-                                    duration,
-                                    call_step(&mut self.steps[index].function, ctx),
-                                )
-                                .await
-                                {
-                                    Ok(result) => result,
-                                    Err(_) => {
-                                        step_log!(
-                                            self.task_id,
-                                            index,
-                                            log::Level::Warn,
-                                            "Timed out after {:?} - {}",
-                                            duration,
-                                            step_desc
-                                        );
-                                        Err(TaskStepStatusErr::Error(format!(
-                                            "timed out after {:?}",
-                                            duration
-                                        )))
-                                    }
-                                }
-                            }
-                            None => call_step(&mut self.steps[index].function, ctx).await,
-                        };
-
-                        match result {
-                            Ok(status) => {
-                                match status {
-                                    TaskStepStatusOk::Success => {
-                                        step_log!(
-                                            self.task_id,
-                                            index,
-                                            log::Level::Debug,
-                                            "Executed successfully - {}",
-                                            step_desc
-                                        );
-                                        self.step_states[index].status = StepStatus::Succeeded;
-                                    }
-                                    TaskStepStatusOk::HadErrors => {
-                                        step_log!(
-                                            self.task_id,
-                                            index,
-                                            log::Level::Debug,
-                                            "Executed with non-fatal errors - {}",
-                                            step_desc
-                                        );
-                                        self.step_states[index].status = StepStatus::HadErrors;
-                                    }
-                                    TaskStepStatusOk::Skipped => {
-                                        step_log!(
-                                            self.task_id,
-                                            index,
-                                            log::Level::Debug,
-                                            "Skipped - {}",
-                                            step_desc
-                                        );
-                                        self.step_states[index].status = StepStatus::Skipped;
-                                    }
-                                }
-                                self.status = Status::Executed;
-                                self.publish_steps();
-                                self.emit_step_finished(run_id, index);
-                                break;
-                            }
-                            Err(err) => {
-                                self.step_states[index].error = Some(err.reason().to_string());
-                                if !err.is_fatal() && cancel.is_cancelled() {
-                                    // A step that gives up because the task is being
-                                    // stopped is interrupted, not failed: no retry and no
-                                    // `on_failure`.
-                                    step_log!(
-                                        self.task_id,
-                                        index,
-                                        log::Level::Info,
-                                        "Stopped early, the task is being stopped: {} - {}",
-                                        err,
-                                        step_desc
-                                    );
-                                    self.step_states[index].status = StepStatus::Cancelled;
-                                    self.run_cancelled = true;
-                                    self.publish_steps();
-                                    self.emit_step_finished(run_id, index);
-                                    stopped = true;
-                                    break;
-                                }
-                                if err.is_fatal() {
-                                    step_log!(
-                                        self.task_id,
-                                        index,
-                                        log::Level::Error,
-                                        "Execution failed and task is marked for deletion: {} - {}",
-                                        err,
-                                        step_desc
-                                    );
-                                    self.step_states[index].status = StepStatus::Failed;
-                                    self.status = Status::ForceRemoved;
-                                } else if (attempt as usize) < max_attempts {
-                                    // `retry` is guaranteed `Some` here: `max_attempts > 1`
-                                    // only when a retry policy is set.
-                                    let delay = retry.as_ref().unwrap().jittered_delay(attempt - 1);
-                                    step_log!(
-                                        self.task_id,
-                                        index,
-                                        log::Level::Warn,
-                                        "Execution failed, retrying (attempt {}/{}) after {:?}: {} - {}",
-                                        attempt,
-                                        max_attempts,
-                                        delay,
-                                        err,
-                                        step_desc
-                                    );
-                                    self.publish_steps();
-                                    if !delay.is_zero() {
-                                        // A stop request cuts the backoff short; the loop
-                                        // head then marks the step cancelled.
-                                        tokio::select! {
-                                            _ = tokio::time::sleep(delay) => {}
-                                            _ = cancel.cancelled() => {}
-                                        }
-                                    }
-                                    continue;
-                                } else if optional {
-                                    // An optional step's failure is recorded but does not
-                                    // end the run.
-                                    step_log!(
-                                        self.task_id,
-                                        index,
-                                        log::Level::Warn,
-                                        "Optional step failed, continuing: {} - {}",
-                                        err,
-                                        step_desc
-                                    );
-                                    self.step_states[index].status = StepStatus::HadErrors;
-                                    self.status = Status::Executed;
-                                    self.publish_steps();
-                                    self.emit_step_finished(run_id, index);
-                                    break;
-                                } else {
-                                    step_log!(
-                                        self.task_id,
-                                        index,
-                                        log::Level::Error,
-                                        "Execution failed: {} - {}",
-                                        err,
-                                        step_desc
-                                    );
-                                    self.step_states[index].status = StepStatus::Failed;
-                                    self.status = Status::Failed;
-                                }
-                                failure = Some((index, err.reason().to_string()));
-                                self.publish_steps();
-                                self.emit_step_finished(run_id, index);
-                                stopped = true;
-                                break;
-                            }
-                        }
+                        in_flight.insert(handle.id(), index);
+                        continue;
+                    } else if self.steps[index].optional {
+                        // An optional step's failure is recorded but does not end the run.
+                        step_log!(
+                            self.task_id,
+                            index,
+                            log::Level::Warn,
+                            "Optional step failed, continuing: {} - {}",
+                            err,
+                            step_desc
+                        );
+                        self.finish_step(&scope, index, StepStatus::HadErrors);
+                        phase[index] = Phase::Done;
+                        continue;
+                    } else {
+                        step_log!(
+                            self.task_id,
+                            index,
+                            log::Level::Error,
+                            "Execution failed: {} - {}",
+                            err,
+                            step_desc
+                        );
                     }
+                    failure.get_or_insert((index, err.reason().to_string()));
+                    halted = true;
+                    self.finish_step(&scope, index, StepStatus::Failed);
+                    phase[index] = Phase::Done;
+                }
+
+                // A step failure that happened before a cancel request is what ended the
+                // run (possible in a parallel task, where other steps were still
+                // running when the request came): report the failure, not a cancel.
+                if failure.is_some() {
+                    self.run_cancelled = false;
                 }
                 // Any step still pending was never reached, either because an earlier
-                // step failed or because the task is being stopped.
+                // step failed or because the run is being stopped.
                 let unreached = if self.run_cancelled {
                     StepStatus::Cancelled
                 } else {
@@ -1743,15 +2080,19 @@ where
                 }
                 // Stream the final per-step outcome (including any skipped steps).
                 self.publish_steps();
-                // Avoid underflow in case of a task without steps.
-                if self.steps.is_empty() {
-                    self.status = Status::Executed
+                if let Some(shared) = &self.sink {
+                    *shared.run_cancel.lock().unwrap() = None;
                 }
-                // An interrupted run did not complete; mark it failed so it is never
-                // mistaken for a success. The task is about to stop anyway.
-                if self.run_cancelled && self.status != Status::ForceRemoved {
-                    self.status = Status::Failed;
-                }
+
+                // An interrupted run did not complete; it is recorded as failed so it is
+                // never mistaken for a success.
+                self.status = if fatal {
+                    Status::ForceRemoved
+                } else if failure.is_some() || self.run_cancelled {
+                    Status::Failed
+                } else {
+                    Status::Executed
+                };
 
                 // Reduce the total executions (if set). Saturate at zero so a task
                 // constructed with `repeat(0)` cannot underflow. An interrupted run does
@@ -1765,7 +2106,7 @@ where
                     Some((index, reason)) => (Some(index), Some(reason)),
                     None => (None, None),
                 };
-                self.last_run = Some(RunRecord {
+                let record = RunRecord {
                     run_id,
                     started_at,
                     finished_at: Some(Utc::now()),
@@ -1773,11 +2114,99 @@ where
                     attempts: attempts_total,
                     error,
                     failed_step,
-                });
+                    trigger: info.trigger,
+                    scheduled_for: info.scheduled_for,
+                };
+                scope.telemetry.run_finished(&record);
+                self.last_run = Some(record);
 
                 Ok(())
             }
         }
+    }
+
+    /// Start attempt `attempt` of the step at `index` in `set`: mark it running, publish
+    /// [`SchedulerEvent::StepStarted`], and spawn the attempt bounded by its timeout.
+    fn launch(
+        &mut self,
+        scope: &RunScope,
+        set: &mut JoinSet<Message>,
+        in_flight: &mut HashMap<tokio::task::Id, usize>,
+        index: usize,
+        attempt: u32,
+    ) {
+        let now = Utc::now();
+        let state = &mut self.step_states[index];
+        state.status = StepStatus::Running;
+        state.attempts = attempt;
+        state.started_at.get_or_insert(now);
+        self.publish_steps();
+        self.emit(SchedulerEvent::StepStarted {
+            task_id: scope.task_id,
+            task_name: self.name.clone(),
+            run_id: scope.run_id,
+            step_index: index,
+            attempt,
+        });
+
+        let ctx = TaskContext {
+            task_id: scope.task_id,
+            task_name: scope.task_name.clone(),
+            run_id: scope.run_id,
+            step_index: index,
+            attempt,
+            blackboard: scope.blackboard.clone(),
+            run_store: scope.run_store.clone(),
+            values: scope.values.clone(),
+            resources: scope.resources.clone(),
+            cancel: scope.cancel.clone(),
+        };
+        let step = &mut self.steps[index];
+        let timeout = step.config.timeout_value().or(scope.timeout);
+        let step_name = step.to_string();
+        // Creating the future borrows the step only until it returns; the future itself
+        // is `'static`, so it can run on its own Tokio task.
+        let future = start_step(&mut step.function, ctx);
+        let attempt_future = async move {
+            let (result, timed_out) = match timeout {
+                Some(duration) => match tokio::time::timeout(duration, future).await {
+                    Ok(result) => (result, None),
+                    Err(_) => (
+                        Err(TaskStepStatusErr::Error(format!(
+                            "timed out after {:?}",
+                            duration
+                        ))),
+                        Some(duration),
+                    ),
+                },
+                None => (future.await, None),
+            };
+            Message::Attempt {
+                index,
+                attempt,
+                result,
+                timed_out,
+            }
+        };
+        let handle = set.spawn(scope.telemetry.instrument_step(
+            attempt_future,
+            index,
+            &step_name,
+            attempt,
+        ));
+        in_flight.insert(handle.id(), index);
+    }
+
+    /// Record the final state of the step at `index`, publish it and report it.
+    fn finish_step(&mut self, scope: &RunScope, index: usize, status: StepStatus) {
+        let state = &mut self.step_states[index];
+        state.status = status;
+        state.finished_at = Some(Utc::now());
+        self.publish_steps();
+        self.emit_step_finished(scope.run_id, index);
+        scope
+            .telemetry
+            .step_finished(&self.steps[index].to_string(), &self.step_states[index]);
     }
 
     /// Publish [`SchedulerEvent::StepFinished`] for the step at `index`.
@@ -1814,7 +2243,7 @@ where
                     None => Status::Scheduled,
                 };
                 if self.status == Status::Scheduled {
-                    match self.schedule.upcoming(self.timezone.clone()).next() {
+                    match self.timing.next(&self.timezone) {
                         Some(next) => self.next_exec = Some(next),
                         None => {
                             // No further executions available; retire the task.
@@ -1898,9 +2327,14 @@ where
         return;
     }
 
+    // The run's cancellation token exists from here on, so the run can be cancelled
+    // while it waits for a permit.
+    let run_cancel = task.cancel.child();
+    *shared.run_cancel.lock().unwrap() = Some(run_cancel.clone());
+
     // Take the pool and scheduler-wide permits. `waiting` is only reported when a
-    // permit is not free right away. A stop request while waiting abandons the run
-    // before it starts.
+    // permit is not free right away. A stop or cancel request while waiting abandons
+    // the run before it starts.
     let limiter = &shared.links.limiter;
     let pool = shared.pool.as_deref();
     let permits = match limiter.try_acquire(pool) {
@@ -1909,30 +2343,65 @@ where
             shared.waiting.store(true, Ordering::SeqCst);
             let acquired = tokio::select! {
                 biased;
-                _ = shared.cancel.cancelled() => None,
+                _ = run_cancel.cancelled() => None,
                 permits = limiter.acquire(pool) => Some(permits),
             };
             shared.waiting.store(false, Ordering::SeqCst);
             let Some(permits) = acquired else {
+                *shared.run_cancel.lock().unwrap() = None;
+                if !task.cancel.is_cancelled() {
+                    // Cancelled through the handle. A scheduled run gives up its slot,
+                    // or the scheduler would dispatch the same slot again; a one-shot
+                    // task has no further slot and leaves.
+                    task_log!(
+                        task.task_id,
+                        log::Level::Info,
+                        "Run cancelled while waiting for a concurrency permit"
+                    );
+                    if kind == RunKind::Scheduled {
+                        task.skip_to_next_slot().await;
+                        publish(task, shared);
+                    }
+                }
                 return;
             };
             // The wait may have pushed the run past its grace period.
             if skip_if_missed(task, shared, kind).await {
+                *shared.run_cancel.lock().unwrap() = None;
                 return;
             }
             permits
         }
     };
 
+    let info = RunInfo {
+        trigger: match kind {
+            RunKind::Scheduled => RunTrigger::Scheduled,
+            RunKind::Triggered => RunTrigger::Triggered,
+            RunKind::Queued => RunTrigger::Queued,
+        },
+        scheduled_for: match kind {
+            RunKind::Scheduled => task.next_exec_utc(),
+            RunKind::Triggered | RunKind::Queued => None,
+        },
+    };
+    task.run_info = info;
+    task.next_run_cancel = Some(run_cancel);
     let started_at = Utc::now();
-    let run_id = shared.start_run(started_at);
+    let run_id = shared.start_run(started_at, info);
     shared.running.store(true, Ordering::SeqCst);
     shared.emit(SchedulerEvent::RunStarted {
         task_id: shared.id,
         task_name: shared.name.clone(),
         run_id,
+        trigger: info.trigger,
+        scheduled_for: info.scheduled_for,
     });
     let ran = task.run_task(run_id).await.is_ok();
+    // `run_task` clears the run's token when it completes; clear it here as well so a
+    // run that did not start cannot leave one behind.
+    task.next_run_cancel = None;
+    *shared.run_cancel.lock().unwrap() = None;
     // Release the permits and publish the record before the callbacks run, so a slow
     // callback does not hold up other runs and observers already see the result.
     drop(permits);
@@ -2842,7 +3311,10 @@ mod test {
             status: StepStatus::Succeeded,
             attempts: 1,
             error: None,
+            started_at: Some(Utc.timestamp_opt(1_700_000_000, 0).unwrap()),
+            finished_at: Some(Utc.timestamp_opt(1_700_000_002, 0).unwrap()),
         };
+        assert_eq!(step.duration(), Some(Duration::from_secs(2)));
         let json = serde_json::to_string(&step).unwrap();
         assert_eq!(serde_json::from_str::<StepState>(&json).unwrap(), step);
 
@@ -2858,7 +3330,11 @@ mod test {
             attempts: 2,
             error: Some("boom".to_string()),
             failed_step: Some(1),
+            trigger: RunTrigger::Scheduled,
+            scheduled_for: Some(Utc.timestamp_opt(1_699_999_999, 0).unwrap()),
         };
+        assert_eq!(record.duration(), Some(Duration::from_secs(1)));
+        assert_eq!(record.delay(), Some(Duration::from_secs(1)));
         let json = serde_json::to_string(&record).unwrap();
         assert_eq!(serde_json::from_str::<RunRecord>(&json).unwrap(), record);
     }
@@ -3310,7 +3786,7 @@ mod test {
         let events = drain_events(&mut events);
         assert!(matches!(
             &events[0],
-            SchedulerEvent::RunStarted { task_id: 2, task_name: Some(n), run_id: 0 } if n == "evented"
+            SchedulerEvent::RunStarted { task_id: 2, task_name: Some(n), run_id: 0, trigger: RunTrigger::Scheduled, scheduled_for: Some(_) } if n == "evented"
         ));
         assert!(matches!(
             &events[1],
@@ -3351,7 +3827,7 @@ mod test {
             Some(RunOutcome::Success)
         );
         // Starting another run leaves the previous outcome in place.
-        shared.start_run(Utc::now());
+        shared.start_run(Utc::now(), RunInfo::default());
         assert_eq!(
             *shared.last_outcome.lock().unwrap(),
             Some(RunOutcome::Success)
@@ -3364,7 +3840,7 @@ mod test {
         let mut task = Task::new("* * * * * *", None, None, Utc).unwrap();
         task.init();
         let shared = TaskShared::new(&task, SchedulerLinks::default());
-        shared.start_run(Utc::now());
+        shared.start_run(Utc::now(), RunInfo::default());
         shared.running.store(true, Ordering::SeqCst);
         shared.abandon_run(Utc::now());
         let history = shared.history.lock().unwrap();

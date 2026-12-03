@@ -1,4 +1,4 @@
-error: a task needs a schedule: a cron string or one of cron, every_seconds, every_minutes, every_hours, hourly_at, daily_at
+error: a task needs a schedule: a cron string or one of cron, every_seconds, every_minutes, every_hours, hourly_at, daily_at, once
  --> tests/ui/task_without_schedule.rs:2:4
   |
 2 | fn job() -> tasklet::Pipeline {

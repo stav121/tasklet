@@ -1,4 +1,4 @@
-error: `#[tasklet::main]` takes no arguments
+error: unknown argument `flavor`; expected one of: crate
  --> tests/ui/main_with_arguments.rs:1:17
   |
 1 | #[tasklet::main(flavor = "current_thread")]

@@ -60,6 +60,7 @@ Every control method exists by id and by name, and returns `true` if the task wa
 | `pause(id)` | `pause_name(name)` | Stop dispatching the task's schedule. A run in progress continues |
 | `resume(id)` | `resume_name(name)` | Dispatch the schedule again. If the next execution time passed during the pause, the [missed-run policy](scheduling.md#late-runs) decides whether it runs now |
 | `trigger(id)` | `trigger_name(name)` | Run the task now |
+| `cancel(id)` | `cancel_name(name)` | Cancel the run in progress (or waiting for a permit) and keep the task; see [Cancelling a run](#cancelling-a-run). Returns `true` only if a run was cancelled |
 | `remove(id)` | `remove_name(name)` | Stop the task and remove it; see [Removing a task](#removing-a-task) |
 
 `trigger` runs the task regardless of its schedule, of a pause, and of its
@@ -99,8 +100,8 @@ async fn main() {
 
 ## Cooperative cancellation
 
-When a task is removed or the scheduler shuts down, the task is asked to stop. Steps see
-the request through their `TaskContext`:
+When a run is cancelled, its task is removed, or the scheduler shuts down, the run is
+asked to stop. Steps see the request through their `TaskContext`:
 
 - `ctx.is_cancelled()` returns `true`.
 - `ctx.cancelled().await` resolves. Use it in `tokio::select!` to cut a long wait short.
@@ -147,10 +148,57 @@ A `Cancelled` run fires neither `on_success` nor `on_failure`, and does not coun
 `repeat`. A task removed during its last repeat therefore reports `FinishReason::Removed`
 (or `Shutdown`), not `Completed`.
 
+## Cancelling a run
+
+`cancel(id)` stops the task's current run without removing the task. The run's steps
+see the request through `ctx.is_cancelled()` and `ctx.cancelled()`, exactly as for a
+removal, and the rules in the table above apply, with three differences:
+
+- The task stays scheduled and runs again on its next slot. A run queued behind the
+  cancelled one (by a trigger or `OverlapPolicy::Queue`) still runs.
+- A step still running when the grace period ends is aborted, and the run still ends
+  normally: it is recorded as `Cancelled`, its `RunFinished` event is published, and the
+  aborted step is `Cancelled`.
+- A `once()` or `at()` task leaves after a cancelled run, as after any run.
+- A run cancelled while it waits for a concurrency permit never starts and leaves no
+  record. A scheduled run gives up its slot (the task continues with the next one, and a
+  one-shot task leaves); a triggered run is simply dropped.
+
+`cancel` returns `true` when a run was in progress or waiting and received the request.
+A run that was already finishing its last step can still end as it would have.
+
+```rust
+use std::time::Duration;
+use tasklet::task::TaskStepStatusErr;
+use tasklet::{Scheduler, TaskBuilder};
+
+#[tokio::main]
+async fn main() {
+    let scheduler = Scheduler::with_timezone(chrono::Utc).add_task(
+        TaskBuilder::new(chrono::Utc)
+            .every_minutes(1)
+            .name("export")
+            .add_step("long export", |ctx| async move {
+                ctx.cancelled().await;
+                Err(TaskStepStatusErr::error("export cancelled"))
+            })
+            .build(),
+    );
+    let handle = scheduler.handle();
+    tokio::spawn(async move {
+        handle.trigger_name("export");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(handle.cancel_name("export"));
+        handle.shutdown();
+    });
+    scheduler.run().await.unwrap();
+}
+```
+
 ## Grace period
 
 `TaskScheduler::grace_period(duration)` sets how long tasks get to finish their current
-run after removal or shutdown. The default is 5 seconds. `Duration::ZERO` aborts runs at
+run after `cancel`, removal or shutdown. The default is 5 seconds. `Duration::ZERO` aborts runs at
 once; tasks stopped this way may not get to run `on_finish`.
 
 ```rust
@@ -234,3 +282,4 @@ async fn main() {
 - [`examples/spawned_scheduler.rs`](../examples/spawned_scheduler.rs): a scheduler in a background Tokio task, driven through its handle.
 - [`examples/events_and_cancellation.rs`](../examples/events_and_cancellation.rs): a long step that stops cooperatively on shutdown.
 - [`examples/control_and_observability.rs`](../examples/control_and_observability.rs): named tasks, pause, trigger and inspection.
+- [`examples/once_at_and_cancel.rs`](../examples/once_at_and_cancel.rs): one-shot tasks and cancelling a single run.

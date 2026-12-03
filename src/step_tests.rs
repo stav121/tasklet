@@ -820,7 +820,7 @@ mod macros {
         let task = nightly_job.into_task(Utc).unwrap();
         assert_eq!(task.name.as_deref(), Some("nightly"));
         assert_eq!(task.description, "Nightly run");
-        let next = task.schedule.upcoming(Utc).next().unwrap();
+        let next = task.timing.first(&Utc).unwrap();
         assert_eq!(next.format("%H:%M:%S").to_string(), "02:30:00");
 
         let task = five.into_task(Utc).unwrap();
@@ -861,7 +861,7 @@ mod macros {
         let task = run_once(TaskBuilder::new(Utc).step(rows).step(borrow_twice)).await;
         assert_eq!(task.step_states[1].status, StepStatus::Failed);
         let error = task.step_states[1].error.clone().unwrap();
-        assert!(error.contains("borrowed twice"), "{error}");
+        assert!(error.contains("already borrowed"), "{error}");
     }
 
     macro_rules! resource_step {
