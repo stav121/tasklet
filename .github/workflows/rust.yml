@@ -29,6 +29,12 @@ jobs:
         # tasklet's `macros` feature, and this run would no longer be feature-free.
         run: cargo clippy -p tasklet --all-targets -- -D warnings
 
+      - name: Clippy (tracing and metrics on their own)
+        # Each feature compiles code paths the other one stubs out.
+        run: |
+          cargo clippy -p tasklet --all-targets --features tracing -- -D warnings
+          cargo clippy -p tasklet --all-targets --features metrics -- -D warnings
+
       - name: Clippy (all features)
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 

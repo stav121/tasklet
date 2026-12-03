@@ -6,11 +6,121 @@ release, newest first. Releases that are not listed here (0.3.x to 0.4.x, 0.4.0 
 
 | Upgrade | Code changes needed | Section |
 |---|---|---|
+| 0.7.x to 0.8.0 | `Sync` run values, matches on `TaskStepStatusErr` and `RunStarted`, permanent missing inputs | [0.7.x to 0.8.0](#07x-to-080) |
 | 0.6.x to 0.7.0 | Exhaustive matches on `TaskStepStatusOk` and `TaskError` | [0.6.x to 0.7.0](#06x-to-070) |
 | 0.5.x to 0.6.0 | Step errors, callbacks, exhaustive matches, generator closures | [0.5.x to 0.6.0](#05x-to-060) |
 | 0.4.x to 0.5.0 | Step closures take a `TaskContext` | [0.4.x to 0.5.0](#04x-to-050) |
 | 0.3.x to 0.4.x | None | |
 | 0.2.x to 0.3.0 | Steps are async, `TaskGenerator::new` returns a `Result` | [0.2.x to 0.3.0](#02x-to-030) |
+
+## 0.7.x to 0.8.0
+
+0.8.0 adds parallel steps, one-shot tasks (`once`, `at`), cancelling a single run
+(`SchedulerHandle::cancel`), step and run timing, the `tracing` and `metrics` features,
+`tasklet::testing`, type-erased run values and a `crate` argument for the macros. Most
+code compiles unchanged; these changes can need edits.
+
+### Checklist
+
+1. Make typed run values `Sync`: values stored with `set_value` or returned from a
+   `#[tasklet::step]` function, and the types steps read.
+2. Add a wildcard arm where you `match` exhaustively on `TaskStepStatusErr`.
+3. Add `..` where you destructure `SchedulerEvent::RunStarted` field by field.
+4. Check retry expectations for missing inputs and resources: they now fail without a
+   retry.
+5. If a `step_if` condition can change between attempts, note that it is now decided on
+   the first attempt only.
+
+### Run values must be `Sync`
+
+Steps of a parallel task can read the same value at the same time, so values are kept
+behind a read-write lock and must be `Send + Sync + 'static` (before: `Send + 'static`).
+The compiler reports the type that is not `Sync`. Wrap it, for example
+`std::sync::Mutex<T>` instead of `std::cell::RefCell<T>`, or keep it in the step that
+uses it.
+
+```rust
+use std::sync::Mutex;
+use tasklet::task::TaskStepStatusOk::Success;
+
+// A `RefCell` is not `Sync`; a `Mutex` is.
+struct Seen(Mutex<Vec<u32>>);
+
+let _task = tasklet::TaskBuilder::new(chrono::Utc)
+    .every_minutes(1)
+    .add_step("record", |ctx| async move {
+        ctx.set_value(Seen(Mutex::new(vec![1])));
+        Ok(Success)
+    })
+    .build();
+```
+
+### `TaskStepStatusErr` has a new variant and is `#[non_exhaustive]`
+
+`TaskStepStatusErr::Permanent(reason)` fails a step without retrying it; the task stays
+scheduled. Build it with `TaskStepStatusErr::permanent(reason)` or
+`StepError::permanent(reason)`. Matches on the enum need a wildcard arm:
+
+```rust
+use tasklet::task::TaskStepStatusErr;
+
+fn kind(error: &TaskStepStatusErr) -> &'static str {
+    match error {
+        TaskStepStatusErr::Error(_) => "retryable",
+        TaskStepStatusErr::ErrorDelete(_) => "fatal",
+        // New in 0.8.0, and room for later variants.
+        _ => "permanent",
+    }
+}
+# assert_eq!(kind(&TaskStepStatusErr::permanent("x")), "permanent");
+```
+
+`err.is_retryable()` tells the kinds apart without a `match`.
+
+### `SchedulerEvent::RunStarted` has two new fields
+
+`RunStarted` now carries `trigger` (what started the run) and `scheduled_for` (its
+schedule slot). Patterns that list every field need `..`:
+
+```rust
+use tasklet::SchedulerEvent;
+
+fn started(event: &SchedulerEvent) -> Option<usize> {
+    match event {
+        SchedulerEvent::RunStarted { run_id, .. } => Some(*run_id),
+        _ => None,
+    }
+}
+# let _ = started;
+```
+
+`RunRecord` gains the same two fields, plus `duration()` and `delay()`; `StepState`
+gains `started_at`, `finished_at` and `duration()`. Both structs were already
+`#[non_exhaustive]`, so reading them needs no change.
+
+### Missing inputs and resources are not retried
+
+A `#[tasklet::step]` that finds no value for an argument, or no registered resource,
+used to fail with a retryable error and use up its retries. It now fails with
+`Permanent`: the step fails at once and the run fails (or continues, for an optional
+step). The same applies to a value borrowed twice by one step. The reasons ("missing
+input ...", "missing resource ...") are unchanged except for the double borrow, which
+now reads "the value ... is already borrowed".
+
+### `step_if` decides on the first attempt
+
+A `step_if` condition used to be checked on every attempt, so a step that failed and was
+retried could turn into `Skipped`. The condition is now checked once, on the first
+attempt; retries run the step.
+
+### Smaller changes
+
+- Steps run on their own Tokio task. A step that relies on a `tokio::task_local!` value
+  set around the scheduler no longer sees it; pass the value as a resource instead.
+- `TaskScheduler::new(0, tz)` treats an idle wait of 0 ms as 1 ms, so the loop no longer
+  spins while nothing is due.
+- `TaskContext::is_cancelled` and `cancelled` also report a run cancelled with
+  `SchedulerHandle::cancel`.
 
 ## 0.6.x to 0.7.0
 

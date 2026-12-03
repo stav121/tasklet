@@ -71,9 +71,15 @@ events if you need the last run after that. A limit of 0 disables history; `run_
 | `run_id` | Per-task run counter, from 0 |
 | `started_at`, `finished_at` | UTC times; `finished_at` is `None` while running |
 | `outcome` | `Success`, `HadErrors`, `Failed`, `ForceRemoved` or `Cancelled`; `None` while running |
-| `attempts` | Step attempts in the run, retries included |
+| `attempts` | Step attempts in the run, summed over all steps and retries included (a successful two-step run reports 2) |
 | `error` | Reason of the failure that ended the run |
 | `failed_step` | Index of the step that failed |
+| `trigger` | What started the run: `RunTrigger::Scheduled`, `Triggered` (through the handle) or `Queued` (requested or due while the previous run was in progress) |
+| `scheduled_for` | The schedule slot of a scheduled run, in UTC; `None` for triggered and queued runs |
+
+`record.duration()` is the run's wall-clock time (`None` while it runs), and
+`record.delay()` how late a scheduled run started after its slot: time spent waiting for
+a concurrency permit, for the previous run, or for a busy process.
 
 ### Step states
 
@@ -88,8 +94,12 @@ of the most recent run. Before the first run every step is `Pending`.
 | `status` | `Pending`, `Running`, `Succeeded`, `HadErrors`, `Failed`, `Skipped` or `Cancelled` |
 | `attempts` | Attempts in this run, 0 if the step has not started |
 | `error` | Reason of the step's last failed attempt in this run |
+| `started_at` | When the step's first attempt started (UTC); `None` if it did not start |
+| `finished_at` | When the step reached its final state (UTC); `None` while it runs and for steps that never started |
 
-`Skipped` means an earlier step failed; `Cancelled` means the task was being stopped. See
+`state.duration()` is the time from the first attempt to the final state, retries and
+backoff included. `Skipped` means an earlier step failed or a `step_if` condition did
+not hold; `Cancelled` means the run was cancelled or the task was being stopped. See
 [Control and shutdown](control-and-shutdown.md#cooperative-cancellation).
 
 ## Events
@@ -148,7 +158,7 @@ async fn main() {
 | `TaskAdded { task_id, task_name }` | A task is registered |
 | `TaskRejected { task_name, reason }` | A task from a `TaskGenerator` or `TaskSpawner` could not be added |
 | `TaskPaused`, `TaskResumed`, `TaskTriggered` `{ task_id, task_name }` | The handle paused, resumed or triggered the task |
-| `RunStarted { task_id, task_name, run_id }` | A run started (after any wait for a permit) |
+| `RunStarted { task_id, task_name, run_id, trigger, scheduled_for }` | A run started (after any wait for a permit); `trigger` and `scheduled_for` as in `RunRecord` |
 | `RunSkipped { task_id, task_name, scheduled_for }` | The missed-run policy skipped a late run |
 | `StepStarted { task_id, task_name, run_id, step_index, attempt }` | A step attempt started |
 | `StepFinished { task_id, task_name, run_id, step }` | A step that started reached its final state for the run, including a step cancelled during a retry backoff |
@@ -156,11 +166,14 @@ async fn main() {
 | `TaskRemoved { task_id, task_name, reason }` | The task left the scheduler, with its `FinishReason`; published once per task. `FinishReason::Panicked` means the task's driver stopped unexpectedly, which only an internal bug can cause |
 
 Order within a run: `RunStarted`, then `StepStarted` for each attempt and `StepFinished`
-for each step that ran, then `RunFinished`. `on_success` or `on_failure` runs after
-`RunFinished` is published.
+for each step that ran, then `RunFinished`. In a [parallel](tasks-and-steps.md#parallel-steps) task the step events of
+different steps interleave. `on_success` or `on_failure` runs after `RunFinished` is
+published.
 Steps that never started (`Skipped`, or `Cancelled` before starting) get no step event;
-their final state is in `report.steps`. A run aborted at the end of the grace period
-publishes no `RunFinished`; its `TaskRemoved` still arrives.
+their final state is in `report.steps`. A run cancelled with `SchedulerHandle::cancel`
+always publishes `RunFinished`, with outcome `Cancelled`. When a whole task is stopped and
+its run is aborted at the end of the grace period, no `RunFinished` is published; its
+`TaskRemoved` still arrives.
 
 `SchedulerEvent::task_id()` returns the event's task id, or `None` for `TaskRejected`,
 `SchedulerStarted` and `SchedulerStopped`.
@@ -179,12 +192,12 @@ publishes no `RunFinished`; its `TaskRemoved` still arrives.
 
 With the `serde` feature, these types implement `Serialize` and `Deserialize`:
 `TaskState`, `Status`, `StepState`, `StepStatus`, `RunRecord`, `RunOutcome`,
-`RunReport`, `FinishReport`, `FinishReason` and `SchedulerEvent`. A control plane can
+`RunTrigger`, `RunReport`, `FinishReport`, `FinishReason` and `SchedulerEvent`. A control plane can
 forward them as they are, for example as JSON over Server-Sent Events.
 
 ```toml
 [dependencies]
-tasklet = { version = "0.6.0", features = ["serde"] }
+tasklet = { version = "0.8.0", features = ["serde"] }
 serde_json = "1"
 ```
 
@@ -205,7 +218,8 @@ while let Ok(event) = events.recv().await {
 ## Matching on these types
 
 `TaskState`, `StepState`, `RunRecord`, `RunReport`, `FinishReport`, `StepStatus`,
-`RunOutcome`, `FinishReason`, `MissedRunPolicy` and `SchedulerEvent` are
+`RunOutcome`, `RunTrigger`, `FinishReason`, `MissedRunPolicy`, `TaskStepStatusErr` and
+`SchedulerEvent` are
 `#[non_exhaustive]`. Read their fields freely, but add a wildcard arm (`_ => ..`) when
 matching on the enums, and use `..` when destructuring the structs. Later releases can
 then add fields and variants without breaking your code.
@@ -217,8 +231,54 @@ The crate logs through the [`log`](https://docs.rs/log) facade; install a logger
 timeouts and rejected tasks at `warn`, and scheduler start and stop at `info`. Per-run
 detail is at `debug`.
 
+## Tracing
+
+With the `tracing` feature, every run opens a `tasklet.run` span and every step attempt a
+`tasklet.step` span inside it. Anything a step logs or traces through
+[`tracing`](https://docs.rs/tracing) is then attributed to its task, run, step and
+attempt, and an OpenTelemetry layer (`tracing-opentelemetry`) turns the spans into
+traces without tasklet depending on OpenTelemetry.
+
+| Span | Fields |
+|---|---|
+| `tasklet.run` | `task_id`, `task_name` (empty if unset), `run_id`, `trigger`, `outcome` (recorded when the run ends) |
+| `tasklet.step` | `step_index`, `step` (its name), `attempt` |
+
+Each run also emits two `DEBUG` events inside its span: `step finished` (with `status`,
+`attempts`, `duration_ms` and `error`) and `run finished` (with `attempts`, `duration_ms`
+and `error`).
+
+```toml
+[dependencies]
+tasklet = { version = "0.8.0", features = ["tracing"] }
+tracing-subscriber = "0.3"
+```
+
+## Metrics
+
+With the `metrics` feature, tasklet records runs and steps through the
+[`metrics`](https://docs.rs/metrics) facade. Install any recorder, for example
+`metrics-exporter-prometheus`, to collect them; without one, recording costs almost
+nothing. The `task` label is the task's name, or its id when it has none.
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `tasklet_runs_total` | counter | `task`, `outcome` | Finished runs |
+| `tasklet_run_duration_seconds` | histogram | `task`, `outcome` | Run duration |
+| `tasklet_run_delay_seconds` | histogram | `task` | How late scheduled runs started after their slot |
+| `tasklet_runs_in_progress` | gauge | `task` | Runs executing now |
+| `tasklet_step_attempts_total` | counter | `task`, `step` | Step attempts, retries included |
+| `tasklet_steps_total` | counter | `task`, `step`, `status` | Steps that reached a final state |
+| `tasklet_step_duration_seconds` | histogram | `task`, `step`, `status` | Step duration, from first attempt to final state |
+
+`outcome` and `status` hold the `Debug` names of `RunOutcome` and `StepStatus`, for
+example `Success` and `Succeeded`. Keep the number of distinct task and step names
+bounded: each name is a label value, and a task created per request with a unique name
+would create a new series every time.
+
 ## Runnable examples
 
 - [`examples/events_and_cancellation.rs`](../examples/events_and_cancellation.rs): following a scheduler through its event stream.
 - [`examples/control_and_observability.rs`](../examples/control_and_observability.rs): task states and run history.
 - [`examples/schedule_helpers_and_streaming.rs`](../examples/schedule_helpers_and_streaming.rs): live step states during a run.
+- [`examples/telemetry.rs`](../examples/telemetry.rs): tracing spans and metrics (`--features tracing,metrics`).

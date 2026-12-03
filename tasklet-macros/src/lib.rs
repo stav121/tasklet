@@ -57,6 +57,8 @@ pub fn main(attr: TokenStream, item: TokenStream) -> TokenStream {
 struct Args {
     positional: Option<LitStr>,
     pairs: Vec<(syn::Ident, Expr)>,
+    /// Bare keys without a value, such as `once` or `parallel`.
+    flags: Vec<syn::Ident>,
 }
 
 impl Parse for Args {
@@ -70,8 +72,19 @@ impl Parse for Args {
         }
         let metas = Punctuated::<Meta, Token![,]>::parse_terminated(input)?;
         let mut pairs = Vec::new();
+        let mut flags: Vec<syn::Ident> = Vec::new();
         for meta in metas {
             match meta {
+                Meta::Path(path) if path.get_ident().is_some() => {
+                    let flag = path.get_ident().cloned().unwrap();
+                    if flags.contains(&flag) {
+                        return Err(syn::Error::new(
+                            flag.span(),
+                            format!("`{flag}` is set twice"),
+                        ));
+                    }
+                    flags.push(flag);
+                }
                 Meta::NameValue(pair) => {
                     let key = pair.path.get_ident().cloned().ok_or_else(|| {
                         syn::Error::new(pair.path.span(), "expected a plain key such as `name`")
@@ -89,7 +102,11 @@ impl Parse for Args {
                 }
             }
         }
-        Ok(Args { positional, pairs })
+        Ok(Args {
+            positional,
+            pairs,
+            flags,
+        })
     }
 }
 
@@ -99,13 +116,43 @@ impl Args {
         Some(self.pairs.remove(index))
     }
 
+    /// Take a bare flag such as `once`.
+    fn take_flag(&mut self, flag: &str) -> Option<syn::Ident> {
+        let index = self.flags.iter().position(|f| f == flag)?;
+        Some(self.flags.remove(index))
+    }
+
     fn reject_rest(&self, allowed: &str) -> syn::Result<()> {
+        if let Some(flag) = self.flags.first() {
+            return Err(syn::Error::new(
+                flag.span(),
+                format!("unknown argument `{flag}`; expected one of: {allowed}"),
+            ));
+        }
         match self.pairs.first() {
             Some((key, _)) => Err(syn::Error::new(
                 key.span(),
                 format!("unknown argument `{key}`; expected one of: {allowed}"),
             )),
             None => Ok(()),
+        }
+    }
+}
+
+/// The path the generated code uses to reach tasklet: `::tasklet`, or the path given
+/// with `crate = "..."` when tasklet is reached through a re-export.
+fn crate_path(args: &mut Args) -> syn::Result<TokenStream2> {
+    match args.take("crate") {
+        None => Ok(quote!(::tasklet)),
+        Some((_, value)) => {
+            let lit = string_literal(&value, "`crate`")?;
+            let path: syn::Path = lit.parse().map_err(|_| {
+                syn::Error::new(
+                    lit.span(),
+                    "`crate` must be a path, for example \"::my_crate::tasklet\"",
+                )
+            })?;
+            Ok(quote!(#path))
         }
     }
 }
@@ -363,6 +410,7 @@ fn outer_docs(function: &ItemFn) -> Vec<&syn::Attribute> {
 }
 
 fn expand_step(mut args: Args, function: ItemFn) -> syn::Result<TokenStream2> {
+    let krate = crate_path(&mut args)?;
     check_plain_fn(&function, "step")?;
     if function.sig.asyncness.is_none() {
         return Err(syn::Error::new(
@@ -385,7 +433,7 @@ fn expand_step(mut args: Args, function: ItemFn) -> syn::Result<TokenStream2> {
         Some((_, value)) => string_literal(&value, "`name`")?,
         None => LitStr::new(&ident.to_string(), ident.span()),
     };
-    let mut config = quote!(::tasklet::step::StepConfig::new());
+    let mut config = quote!(#krate::step::StepConfig::new());
     if let Some((_, value)) = args.take("timeout") {
         let value = duration(&value)?;
         config = quote!(#config.timeout(#value));
@@ -393,13 +441,13 @@ fn expand_step(mut args: Args, function: ItemFn) -> syn::Result<TokenStream2> {
     if let Some((_, value)) = args.take("retry") {
         config = quote!(#config.retry(#value));
     }
-    args.reject_rest("name, timeout, retry")?;
+    args.reject_rest("name, timeout, retry, crate")?;
 
     // Classify the arguments.
     let mut extract = Vec::new();
     let mut lock = Vec::new();
     let mut pass = Vec::new();
-    let mut signature = quote!(::tasklet::step::StepSignature::new());
+    let mut signature = quote!(#krate::step::StepSignature::new());
     let mut seen: Vec<(String, Span)> = Vec::new();
     for (index, input) in function.sig.inputs.iter().enumerate() {
         let FnArg::Typed(typed) = input else {
@@ -429,31 +477,28 @@ fn expand_step(mut args: Args, function: ItemFn) -> syn::Result<TokenStream2> {
             ArgKind::ContextOwned => pass.push(quote!(::std::clone::Clone::clone(&__tasklet_ctx))),
             ArgKind::Borrow(ty) => {
                 signature = quote!(#signature.reads::<#ty>());
-                extract
-                    .push(quote!(let #slot = ::tasklet::__private::input::<#ty>(&__tasklet_ctx)?;));
-                lock.push(quote!(let #value = ::tasklet::__private::borrow(&#slot)?;));
+                extract.push(quote!(let #slot = #krate::__private::input::<#ty>(&__tasklet_ctx)?;));
+                lock.push(quote!(let #value = #krate::__private::borrow(&#slot)?;));
                 pass.push(quote!(&*#value));
             }
             ArgKind::BorrowMut(ty) => {
-                signature = quote!(#signature.reads::<#ty>());
-                extract
-                    .push(quote!(let #slot = ::tasklet::__private::input::<#ty>(&__tasklet_ctx)?;));
-                lock.push(quote!(let mut #value = ::tasklet::__private::borrow(&#slot)?;));
+                signature = quote!(#signature.modifies::<#ty>());
+                extract.push(quote!(let #slot = #krate::__private::input::<#ty>(&__tasklet_ctx)?;));
+                lock.push(quote!(let mut #value = #krate::__private::borrow_mut(&#slot)?;));
                 pass.push(quote!(&mut *#value));
             }
             ArgKind::Cloned(ty) => {
                 signature = quote!(#signature.reads::<#ty>());
-                extract
-                    .push(quote!(let #slot = ::tasklet::__private::input::<#ty>(&__tasklet_ctx)?;));
+                extract.push(quote!(let #slot = #krate::__private::input::<#ty>(&__tasklet_ctx)?;));
                 lock.push(quote!(
-                    let #value: #ty = ::std::clone::Clone::clone(&*::tasklet::__private::borrow(&#slot)?);
+                    let #value: #ty = ::std::clone::Clone::clone(&*#krate::__private::borrow(&#slot)?);
                 ));
                 pass.push(quote!(#value));
             }
             ArgKind::Resource(ty) => {
                 signature = quote!(#signature.uses::<#ty>());
                 extract.push(quote!(
-                    let #value = ::tasklet::__private::resource::<#ty>(&__tasklet_ctx)?;
+                    let #value = #krate::__private::resource::<#ty>(&__tasklet_ctx)?;
                 ));
                 pass.push(quote!(#value));
             }
@@ -494,40 +539,42 @@ fn expand_step(mut args: Args, function: ItemFn) -> syn::Result<TokenStream2> {
             #inner
         }
 
-        impl ::tasklet::step::Step for #hidden {
+        impl #krate::step::Step for #hidden {
             fn name(&self) -> ::std::borrow::Cow<'static, str> {
                 ::std::borrow::Cow::Borrowed(#name)
             }
 
-            fn signature(&self) -> ::std::option::Option<::tasklet::step::StepSignature> {
-                ::std::option::Option::Some(::tasklet::__private::writes::<#output_type>(#signature))
+            fn signature(&self) -> ::std::option::Option<#krate::step::StepSignature> {
+                ::std::option::Option::Some(#krate::__private::writes::<#output_type>(#signature))
             }
 
-            fn config(&self) -> ::tasklet::step::StepConfig {
+            fn config(&self) -> #krate::step::StepConfig {
                 #config
             }
 
-            fn call(&mut self, __tasklet_ctx: ::tasklet::TaskContext) -> ::tasklet::task::StepFuture {
+            fn call(&mut self, __tasklet_ctx: #krate::TaskContext) -> #krate::task::StepFuture {
                 ::std::boxed::Box::pin(async move {
                     #(#extract)*
                     #(#lock)*
                     let __tasklet_output: #output_type = #hidden::run(#(#pass),*).await;
-                    ::tasklet::__private::finish(&__tasklet_ctx, __tasklet_output)
+                    #krate::__private::finish(&__tasklet_ctx, __tasklet_output)
                 })
             }
         }
 
         #(#docs)*
-        #vis fn #ident(_: ::tasklet::step::StepToken) -> #hidden {
+        #vis fn #ident(_: #krate::step::StepToken) -> #hidden {
             #hidden
         }
     })
 }
 
 /// The schedule keys a task accepts, with the builder call each one becomes.
-const SCHEDULE_KEYS: &str = "cron, every_seconds, every_minutes, every_hours, hourly_at, daily_at";
+const SCHEDULE_KEYS: &str =
+    "cron, every_seconds, every_minutes, every_hours, hourly_at, daily_at, once";
 
 fn expand_task(mut args: Args, function: ItemFn) -> syn::Result<TokenStream2> {
+    let krate = crate_path(&mut args)?;
     check_plain_fn(&function, "task function")?;
     if let Some(asyncness) = &function.sig.asyncness {
         return Err(syn::Error::new(
@@ -568,6 +615,9 @@ fn expand_task(mut args: Args, function: ItemFn) -> syn::Result<TokenStream2> {
         let (hour, minute) = parse_time(&lit)?;
         schedules.push((key.span(), quote!(.daily_at(#hour, #minute))));
     }
+    if let Some(flag) = args.take_flag("once") {
+        schedules.push((flag.span(), quote!(.once())));
+    }
     let schedule = match schedules.len() {
         1 => schedules.remove(0).1,
         0 => {
@@ -592,7 +642,10 @@ fn expand_task(mut args: Args, function: ItemFn) -> syn::Result<TokenStream2> {
         Some((_, value)) => string_literal(&value, "`description`")?,
         None => name.clone(),
     };
-    args.reject_rest(&format!("{SCHEDULE_KEYS}, name, description"))?;
+    let parallel = args.take_flag("parallel").map(|_| quote!(.parallel()));
+    args.reject_rest(&format!(
+        "{SCHEDULE_KEYS}, name, description, parallel, crate"
+    ))?;
 
     // As for steps: a hidden struct implements `IntoTask`, and the function's name is
     // given to a plain function returning it.
@@ -612,29 +665,30 @@ fn expand_task(mut args: Args, function: ItemFn) -> syn::Result<TokenStream2> {
             #inner
         }
 
-        impl ::tasklet::IntoTask for #hidden {
+        impl #krate::IntoTask for #hidden {
             fn into_task<__TaskletTz>(
                 self,
                 timezone: __TaskletTz,
-            ) -> ::tasklet::TaskResult<::tasklet::Task<__TaskletTz>>
+            ) -> #krate::TaskResult<#krate::Task<__TaskletTz>>
             where
-                __TaskletTz: ::tasklet::__private::chrono::TimeZone
+                __TaskletTz: #krate::__private::chrono::TimeZone
                     + ::std::clone::Clone
                     + ::std::marker::Send
                     + 'static,
-                <__TaskletTz as ::tasklet::__private::chrono::TimeZone>::Offset: ::std::marker::Send,
+                <__TaskletTz as #krate::__private::chrono::TimeZone>::Offset: ::std::marker::Send,
             {
-                ::tasklet::TaskBuilder::new(timezone)
+                #krate::TaskBuilder::new(timezone)
                     #schedule
                     .name(#name)
                     .description(#description)
                     .pipeline(#hidden::pipeline())
+                    #parallel
                     .build()
             }
         }
 
         #(#docs)*
-        #vis fn #ident(_: ::tasklet::TaskToken) -> #hidden {
+        #vis fn #ident(_: #krate::TaskToken) -> #hidden {
             #hidden
         }
     })
@@ -703,12 +757,15 @@ fn parse_time(lit: &LitStr) -> syn::Result<(u32, u32)> {
 }
 
 fn expand_main(attr: TokenStream2, function: ItemFn) -> syn::Result<TokenStream2> {
-    if !attr.is_empty() {
+    let mut args: Args = syn::parse2(attr)?;
+    let krate = crate_path(&mut args)?;
+    if let Some(positional) = &args.positional {
         return Err(syn::Error::new(
-            attr.span(),
-            "`#[tasklet::main]` takes no arguments",
+            positional.span(),
+            "`#[tasklet::main]` takes no schedule; its only argument is `crate`",
         ));
     }
+    args.reject_rest("crate")?;
     if function.sig.asyncness.is_none() {
         return Err(syn::Error::new(
             function.sig.fn_token.span(),
@@ -729,7 +786,7 @@ fn expand_main(attr: TokenStream2, function: ItemFn) -> syn::Result<TokenStream2
     Ok(quote! {
         #(#attrs)*
         #vis fn #ident() #output {
-            ::tasklet::__private::block_on(async move #body)
+            #krate::__private::block_on(async move #body)
         }
     })
 }

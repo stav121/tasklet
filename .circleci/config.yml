@@ -18,6 +18,8 @@ jobs:
           name: Clippy
           command: |
             cargo clippy -p tasklet --all-targets -- -D warnings
+            cargo clippy -p tasklet --all-targets --features tracing -- -D warnings
+            cargo clippy -p tasklet --all-targets --features metrics -- -D warnings
             cargo clippy --workspace --all-targets --all-features -- -D warnings
       - run:
           name: Stable Build

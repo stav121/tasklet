@@ -1,0 +1,5 @@
+error: `crate` must be a path, for example "::my_crate::tasklet"
+ --> tests/ui/step_bad_crate_path.rs:1:25
+  |
+1 | #[tasklet::step(crate = "not a path")]
+  |                         ^^^^^^^^^^^^

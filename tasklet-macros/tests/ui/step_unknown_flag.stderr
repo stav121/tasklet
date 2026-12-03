@@ -1,0 +1,5 @@
+error: unknown argument `parallel`; expected one of: name, timeout, retry, crate
+ --> tests/ui/step_unknown_flag.rs:1:17
+  |
+1 | #[tasklet::step(parallel)]
+  |                 ^^^^^^^^

@@ -9,7 +9,7 @@ own.
 
 ```toml
 [dependencies]
-tasklet = { version = "0.7", features = ["macros"] }
+tasklet = { version = "0.8", features = ["macros"] }
 ```
 
 Documentation and examples are in the tasklet crate and its

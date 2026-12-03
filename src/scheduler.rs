@@ -1,7 +1,6 @@
 use crate::errors::{TaskError, TaskResult};
-use crate::events::{SchedulerEvent, EVENT_CAPACITY};
+use crate::events::SchedulerEvent;
 use crate::generator::TaskGenerator;
-use crate::limits::Limiter;
 use crate::step::{check_steps, Resources};
 use crate::task::{
     run_task, FinishReason, RunKind, RunOutcome, RunRecord, SchedulerLinks, Status, StepState,
@@ -19,7 +18,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 /// The default time stopped tasks get to finish their current run.
-const DEFAULT_GRACE_PERIOD: Duration = Duration::from_secs(5);
+pub(crate) const DEFAULT_GRACE_PERIOD: Duration = Duration::from_secs(5);
 
 /// How long to wait for an aborted driver to actually stop before closing its books.
 const ABORT_SETTLE: Duration = Duration::from_millis(100);
@@ -381,6 +380,41 @@ impl SchedulerHandle {
             .unwrap_or_default()
     }
 
+    /// Cancel the run of the task with the given id that is in progress or waiting for a
+    /// concurrency permit, without removing the task.
+    ///
+    /// The run's steps see the request through [`TaskContext::is_cancelled`] and
+    /// [`TaskContext::cancelled`](crate::TaskContext::cancelled); no further step and no
+    /// retry starts. Steps still running after the scheduler's
+    /// [grace period](TaskScheduler::grace_period) are aborted. The run is recorded as
+    /// [`RunOutcome::Cancelled`], fires neither `on_success` nor `on_failure`, and does
+    /// not count towards [`repeat`](crate::TaskBuilder::repeat). The task stays scheduled
+    /// (a [`once`](crate::TaskBuilder::once) task leaves, as after any run), and a run
+    /// queued behind the cancelled one still runs.
+    ///
+    /// A run cancelled while it waits for a permit never starts and leaves no record; a
+    /// scheduled run gives up its slot and the task continues with the next one (a
+    /// one-shot task leaves).
+    ///
+    /// Returns `true` if a run was in progress or waiting and the request reached it,
+    /// `false` if the task is unknown or idle. A run that was already finishing its last
+    /// step can still end as it would have.
+    ///
+    /// [`TaskContext::is_cancelled`]: crate::TaskContext::is_cancelled
+    pub fn cancel(&self, id: usize) -> bool {
+        let mut cancelled = false;
+        self.with_entry(id, |e| {
+            if let Some(token) = e.shared.run_cancel.lock().unwrap().as_ref() {
+                token.cancel();
+                cancelled = true;
+            }
+        });
+        if cancelled {
+            scheduler_log!(log::Level::Info, "Cancelled the current run of task {}", id);
+        }
+        cancelled
+    }
+
     /// Pause the task with the given id: its schedule stops being dispatched until
     /// [`resume`](Self::resume) is called. A run already in progress is not interrupted,
     /// and [`trigger`](Self::trigger) still runs a paused task.
@@ -488,6 +522,14 @@ impl SchedulerHandle {
             .unwrap_or(false)
     }
 
+    /// Cancel the current run of the task registered under the given name; see
+    /// [`cancel`](Self::cancel). Returns `true` if a run was cancelled.
+    pub fn cancel_name(&self, name: &str) -> bool {
+        self.id_of_name(name)
+            .map(|id| self.cancel(id))
+            .unwrap_or(false)
+    }
+
     /// Remove the task registered under the given name. Returns `true` if found.
     pub fn remove_name(&self, name: &str) -> bool {
         self.id_of_name(name)
@@ -525,7 +567,7 @@ where
     /// The (optional) task generation function.
     task_gen: Option<TaskGenerator<T>>,
     /// The longest time the loop sleeps without re-checking, in ms.
-    sleep: usize,
+    pub(crate) sleep: usize,
     /// The id that should be assigned to the next appended task.
     next_id: usize,
     /// The main timezone used for the scheduler.
@@ -579,12 +621,7 @@ where
             registry: Arc::new(Mutex::new(Vec::new())),
             spawn_tx,
             spawn_rx,
-            links: SchedulerLinks {
-                events: broadcast::channel(EVENT_CAPACITY).0,
-                wake: Arc::new(Notify::new()),
-                limiter: Arc::new(Limiter::default()),
-                resources: Resources::default(),
-            },
+            links: SchedulerLinks::default(),
             grace: DEFAULT_GRACE_PERIOD,
             strict_resources: false,
         }
@@ -651,7 +688,8 @@ where
     /// ```
     pub fn new(sleep: usize, timezone: T) -> TaskScheduler<T> {
         TaskScheduler {
-            sleep,
+            // A zero idle wait would make the loop spin while nothing is due.
+            sleep: sleep.max(1),
             ..TaskScheduler::default(timezone)
         }
     }
@@ -671,6 +709,7 @@ where
     /// ```
     pub fn grace_period(&mut self, grace: Duration) -> &mut TaskScheduler<T> {
         self.grace = grace;
+        self.links.set_grace(grace);
         self
     }
 
@@ -2794,6 +2833,8 @@ mod test {
             attempts: 1,
             error: Some("stopped".to_string()),
             failed_step: None,
+            trigger: crate::RunTrigger::Triggered,
+            scheduled_for: None,
         };
         let events = vec![
             SchedulerEvent::RunFinished {

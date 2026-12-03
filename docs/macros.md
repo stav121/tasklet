@@ -14,7 +14,7 @@ applies unchanged.
 
 ```toml
 [dependencies]
-tasklet = { version = "0.7", features = ["macros"] }
+tasklet = { version = "0.8", features = ["macros"] }
 ```
 
 The feature adds the `tasklet-macros` crate and a multi-thread Tokio runtime for
@@ -108,7 +108,7 @@ A step receives its arguments by type:
 | Argument | Supplied from |
 |---|---|
 | `&T` | The value of type `T` an earlier step of the same run produced, borrowed |
-| `&mut T` | The same value, mutably borrowed. Later steps see the changes |
+| `&mut T` | The same value, mutably borrowed. Later steps see the changes. In a [parallel](#parallel-tasks) task no other step using `T` runs at the same time |
 | `T` | A clone of that value. `T` must implement `Clone` |
 | `Shared<T>` | The resource of type `T` registered on the scheduler |
 | `&TaskContext` or `TaskContext` | The step's context: ids, attempt number, cancellation. `Ctx` is a shorter alias |
@@ -124,7 +124,7 @@ Argument types must be sized and owned: take `&String`, not `&str`.
 A step can take each value type once. `fn f(a: &Conn, b: &mut Conn)` does not compile.
 The attribute compares the types as written, so the same type spelled two ways (`Conn`
 and an alias of it) gets through; such a step fails at run time with "the value is
-borrowed twice" instead of waiting forever.
+already borrowed" instead of waiting forever. Value types must be `Send + Sync`.
 
 A borrowed value returns to the run when the step ends, including when the step fails,
 times out or panics. A retried attempt therefore finds its inputs again. Values do not
@@ -156,6 +156,10 @@ async fn parse_limit(text: &String) -> StepResult<u32> {
     if limit == 0 {
         // Retried under the step's or the task's retry policy.
         return Err(StepError::msg("limit must be positive"));
+    }
+    if limit % 2 == 1 {
+        // Not retried, because retrying cannot fix it; the task stays scheduled.
+        return Err(StepError::permanent("limit must be even"));
     }
     if limit > 1_000_000 {
         // Not retried; the task is removed from the scheduler.
@@ -208,10 +212,26 @@ fn advances() {
 }
 ```
 
-To test a step together with the scheduler, add it to a task with a schedule that never
-comes due (for example `"0 0 0 1 1 * 2099"`), start a `Scheduler`, trigger the task
-through `SchedulerHandle::trigger_name` and read the `RunReport` from a
-`SchedulerEvent::RunFinished` event.
+To run a step itself in a test, with its inputs and resources, use
+`tasklet::testing::TestRun`; [Testing](testing.md) describes it:
+
+```rust
+use tasklet::prelude::*;
+use tasklet::testing::TestRun;
+
+#[derive(Clone, Debug, PartialEq)]
+struct Doubled(u32);
+
+#[tasklet::step]
+async fn double(input: &u32) -> StepResult<Doubled> {
+    Ok(Doubled(input * 2))
+}
+
+# tokio_test::block_on(async {
+let report = TestRun::new().value(21u32).run_step(double).await.unwrap();
+assert_eq!(report.value::<Doubled>(), Some(Doubled(42)));
+# });
+```
 
 ## Tasks
 
@@ -232,9 +252,50 @@ Each task takes exactly one schedule:
 | `every_hours = 2` | Every 2 hours, on the hour (1 to 23) |
 | `hourly_at = 15` | At minute 15 of every hour (0 to 59) |
 | `daily_at = "02:30"` | Every day at 02:30 |
+| `once` | One time, as soon as the scheduler starts; the task then leaves |
 
 Every schedule is checked at compile time. Schedules are read in the scheduler's timezone: local time for `Scheduler::new()`, or
 the zone given to `Scheduler::with_timezone`.
+
+### Parallel tasks
+
+Add `parallel` to start each step as soon as the steps it depends on have finished,
+instead of one after the other. The attribute already knows what each step reads and
+writes from its argument and return types, so two steps that only read a value run at
+the same time:
+
+```rust
+use tasklet::prelude::*;
+
+#[derive(Clone)]
+struct Orders(Vec<u32>);
+struct Revenue(u32);
+struct Count(usize);
+
+#[tasklet::step]
+async fn load() -> StepResult<Orders> {
+    Ok(Orders(vec![120, 80, 45]))
+}
+
+#[tasklet::step]
+async fn revenue(orders: &Orders) -> StepResult<Revenue> {
+    Ok(Revenue(orders.0.iter().sum()))
+}
+
+#[tasklet::step]
+async fn count(orders: &Orders) -> StepResult<Count> {
+    Ok(Count(orders.0.len()))
+}
+
+// `revenue` and `count` both wait for `load`, then run together.
+#[tasklet::task(every_minutes = 15, parallel)]
+fn order_stats() -> Pipeline {
+    Pipeline::new().step(load).step(revenue).step(count)
+}
+# let _ = order_stats;
+```
+
+The dependency rules are in [Parallel steps](tasks-and-steps.md#parallel-steps).
 
 ### Name and description
 
@@ -393,13 +454,15 @@ let _handle = scheduler.handle();
 
 ## Rules and limits
 
-* **Crate name.** The generated code refers to `::tasklet`. Renaming the dependency in
-  `Cargo.toml` breaks it.
+* **Crate name.** The generated code refers to `::tasklet`. A crate that re-exports
+  tasklet, or a renamed dependency, passes the path with `crate`:
+  `#[tasklet::step(crate = "::my_framework::tasklet")]`. `#[tasklet::task]` and
+  `#[tasklet::main]` take the same argument.
 * **One value per type.** Values and resources are keyed by type. Use newtypes to keep
   two values of the same type apart.
 * **Missing inputs at run time.** A value that a skipped or failed optional step did not
-  produce makes the later step fail with "missing input". That failure is retryable like
-  any other, so it uses up the step's retries before the run fails.
+  produce makes the later step fail with "missing input". The failure is permanent: the
+  step is not retried, and the run fails (or continues, for an optional step).
 * **Lifetimes.** Values live for one run, resources for the scheduler's lifetime, and
   the task-level `Blackboard` across runs.
 
@@ -462,6 +525,8 @@ A runnable version is [`examples/steps_without_macros.rs`](../examples/steps_wit
 | [`typed_steps_and_resources`](../examples/typed_steps_and_resources.rs) | Each kind of step argument and the `?` operator |
 | [`conditional_and_optional_steps`](../examples/conditional_and_optional_steps.rs) | `step_if` and `optional`, and how they appear in run reports |
 | [`steps_without_macros`](../examples/steps_without_macros.rs) | A hand-written `Step`, a `Pipeline` and the `Scheduler` front end without the `macros` feature |
+| [`parallel_steps`](../examples/parallel_steps.rs) | A `parallel` task whose independent steps run at the same time |
+| [`testing_steps`](../examples/testing_steps.rs) | `TestRun` on a step, a pipeline and a `#[tasklet::task]` |
 
-Run the first three with `--features macros`, for example
+Run all but `steps_without_macros` with `--features macros`, for example
 `cargo run --example macros_app --features macros`.

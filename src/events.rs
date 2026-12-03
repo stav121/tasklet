@@ -7,7 +7,7 @@
 //! [`RecvError::Lagged`](tokio::sync::broadcast::error::RecvError::Lagged) and skips
 //! ahead. Publishing costs almost nothing when nobody is subscribed.
 
-use crate::task::{FinishReason, RunReport, StepState};
+use crate::task::{FinishReason, RunReport, RunTrigger, StepState};
 use chrono::{DateTime, Utc};
 
 /// How many undelivered events each subscriber can fall behind before it starts
@@ -82,6 +82,10 @@ pub enum SchedulerEvent {
         task_name: Option<String>,
         /// The run's id.
         run_id: usize,
+        /// What started the run.
+        trigger: RunTrigger,
+        /// The schedule slot the run is for (UTC); `None` for triggered and queued runs.
+        scheduled_for: Option<DateTime<Utc>>,
     },
     /// A scheduled run was skipped because it was dispatched later than the task's
     /// [`MissedRunPolicy`](crate::MissedRunPolicy) allows.
